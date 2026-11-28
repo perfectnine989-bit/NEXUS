@@ -49,6 +49,7 @@ jobs:
                   INFOPLIST_KEY_UILaunchScreen_Generation: YES
                   INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
                   INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
                   CODE_SIGNING_ALLOWED: NO
           PROJEOF
           cat > Sources/NexusApp.swift <<'SWIFTEOF'
@@ -71,6 +72,7 @@ jobs:
           cat > Sources/Models.swift <<'SWIFTEOF'
           import SwiftUI
           import Security
+          import CryptoKit
           // MARK: - Оформление
           enum Theme {
               static let accent = Color(red: 0.42, green: 0.62, blue: 1.0)
@@ -114,6 +116,7 @@ jobs:
               var port = 22
               var username = ""
               var startCommand = ""
+              var useKey: Bool? = nil
           }
           final class ServerStore: ObservableObject {
               @Published var servers: [Server] = [] {
@@ -142,27 +145,27 @@ jobs:
                   }
               }
           }
-          // MARK: - Пароли (Keychain, с запасным вариантом для неподписанных сборок)
+          // MARK: - Секреты (Keychain, с запасным вариантом для неподписанных сборок)
           enum Secrets {
-              private static func query(_ id: UUID) -> [String: Any] {
+              private static func query(_ account: String) -> [String: Any] {
                   [
                       kSecClass as String: kSecClassGenericPassword,
                       kSecAttrService as String: "nexus.ssh",
-                      kSecAttrAccount as String: id.uuidString
+                      kSecAttrAccount as String: account
                   ]
               }
-              static func set(_ password: String, id: UUID) {
-                  SecItemDelete(query(id) as CFDictionary)
-                  var q = query(id)
-                  q[kSecValueData as String] = Data(password.utf8)
+              static func setValue(_ value: String, forKey account: String) {
+                  SecItemDelete(query(account) as CFDictionary)
+                  var q = query(account)
+                  q[kSecValueData as String] = Data(value.utf8)
                   if SecItemAdd(q as CFDictionary, nil) != errSecSuccess {
-                      UserDefaults.standard.set(password, forKey: "pw." + id.uuidString)
+                      UserDefaults.standard.set(value, forKey: "pw." + account)
                   } else {
-                      UserDefaults.standard.removeObject(forKey: "pw." + id.uuidString)
+                      UserDefaults.standard.removeObject(forKey: "pw." + account)
                   }
               }
-              static func get(id: UUID) -> String {
-                  var q = query(id)
+              static func value(forKey account: String) -> String? {
+                  var q = query(account)
                   q[kSecReturnData as String] = true
                   q[kSecMatchLimit as String] = kSecMatchLimitOne
                   var out: AnyObject?
@@ -171,12 +174,49 @@ jobs:
                      let text = String(data: data, encoding: .utf8) {
                       return text
                   }
-                  return UserDefaults.standard.string(forKey: "pw." + id.uuidString) ?? ""
+                  return UserDefaults.standard.string(forKey: "pw." + account)
+              }
+              static func set(_ password: String, id: UUID) {
+                  setValue(password, forKey: id.uuidString)
+              }
+              static func get(id: UUID) -> String {
+                  value(forKey: id.uuidString) ?? ""
+              }
+          }
+          // MARK: - Ключ приложения (один на все серверы)
+          enum AppKey {
+              private static let account = "app.ed25519.key"
+              private static func key() -> Curve25519.Signing.PrivateKey {
+                  if let b64 = Secrets.value(forKey: account),
+                     let data = Data(base64Encoded: b64),
+                     let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: data) {
+                      return key
+                  }
+                  let fresh = Curve25519.Signing.PrivateKey()
+                  Secrets.setValue(fresh.rawRepresentation.base64EncodedString(), forKey: account)
+                  return fresh
+              }
+              static func privateKeyData() -> Data {
+                  key().rawRepresentation
+              }
+              /// Строка для файла authorized_keys на сервере
+              static func authorizedLine() -> String {
+                  func field(_ d: Data) -> Data {
+                      var length = UInt32(d.count).bigEndian
+                      return Data(bytes: &length, count: 4) + d
+                  }
+                  let blob = field(Data("ssh-ed25519".utf8)) + field(key().publicKey.rawRepresentation)
+                  return "ssh-ed25519 " + blob.base64EncodedString() + " nexus-app"
+              }
+              /// Готовая команда: вставить в Termius на сервере один раз
+              static func installCommand() -> String {
+                  "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '\(authorizedLine())' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
               }
           }
           SWIFTEOF
           cat > Sources/SSHSession.swift <<'SWIFTEOF'
           import Foundation
+          import CryptoKit
           import Citadel
           import NIOCore
           import NIOSSH
@@ -198,7 +238,7 @@ jobs:
               private var generation = 0
               private var cols = 80
               private var rows = 24
-              func connect(host: String, port: Int, user: String, password: String,
+              func connect(host: String, port: Int, user: String, password: String, keyData: Data?,
                            startCommand: String, cols: Int, rows: Int) {
                   disconnect()
                   generation += 1
@@ -214,12 +254,17 @@ jobs:
                   }
                   let width = cols
                   let height = rows
+                  var method: SSHAuthenticationMethod = .passwordBased(username: user, password: password)
+                  if let keyData, let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: keyData) {
+                      method = .ed25519(username: user, privateKey: key)
+                  }
+                  let authMethod = method
                   task = Task { [weak self] in
                       do {
                           let client = try await SSHClient.connect(
                               host: host,
                               port: port,
-                              authenticationMethod: .passwordBased(username: user, password: password),
+                              authenticationMethod: authMethod,
                               hostKeyValidator: .acceptAnything(),
                               reconnect: .never
                           )
@@ -306,6 +351,7 @@ jobs:
               let view = TerminalView(frame: .zero)
               let ssh = SSHSession()
               @Published var toast: String?
+              @Published var authInfo = ""
               /// Снимки экрана в моменты, когда пользователь нажимал Enter. Всё, что изменилось после снимка, считается "выводом".
               private var marks: [[String]] = []
               private var cols = 80
@@ -324,11 +370,17 @@ jobs:
               // MARK: Подключение
               func start(_ server: Server) {
                   marks.removeAll()
+                  let useKey = server.useKey ?? false
+                  let password = Secrets.get(id: server.id)
+                  authInfo = useKey
+                      ? "Вход по ключу приложения, логин: \(server.username)"
+                      : "Логин: \(server.username), длина пароля: \(password.count)"
                   ssh.connect(
                       host: server.host,
                       port: server.port,
                       user: server.username,
-                      password: Secrets.get(id: server.id),
+                      password: password,
+                      keyData: useKey ? AppKey.privateKeyData() : nil,
                       startCommand: server.startCommand,
                       cols: cols,
                       rows: rows
@@ -583,6 +635,8 @@ jobs:
               @Environment(\.dismiss) private var dismiss
               @State private var server: Server
               @State private var password: String
+              @State private var showPassword = false
+              @State private var keyCopied = false
               init(server: Server) {
                   _server = State(initialValue: server)
                   _password = State(initialValue: Secrets.get(id: server.id))
@@ -608,7 +662,42 @@ jobs:
                               TextField("Пользователь", text: $server.username)
                                   .textInputAutocapitalization(.never)
                                   .autocorrectionDisabled()
-                              SecureField("Пароль", text: $password)
+                              Toggle("Вход по ключу приложения", isOn: Binding(
+                                  get: { server.useKey ?? false },
+                                  set: { server.useKey = $0 }
+                              ))
+                              if !(server.useKey ?? false) {
+                                  HStack {
+                                      Group {
+                                          if showPassword {
+                                              TextField("Пароль", text: $password)
+                                          } else {
+                                              SecureField("Пароль", text: $password)
+                                          }
+                                      }
+                                      .textInputAutocapitalization(.never)
+                                      .autocorrectionDisabled()
+                                      Button {
+                                          showPassword.toggle()
+                                      } label: {
+                                          Image(systemName: showPassword ? "eye.slash" : "eye")
+                                              .foregroundStyle(.secondary)
+                                      }
+                                      .buttonStyle(.plain)
+                                  }
+                              }
+                          }
+                          if server.useKey ?? false {
+                              Section {
+                                  Button(keyCopied ? "Скопировано" : "Скопировать команду для сервера") {
+                                      UIPasteboard.general.string = AppKey.installCommand()
+                                      keyCopied = true
+                                  }
+                              } header: {
+                                  Text("Ключ")
+                              } footer: {
+                                  Text("Один раз вставьте эту команду в Termius на этом сервере и нажмите Enter. После этого приложение входит без пароля.")
+                              }
                           }
                           Section {
                               TextField("Например: claude", text: $server.startCommand)
@@ -638,6 +727,8 @@ jobs:
                           }
                           ToolbarItem(placement: .navigationBarTrailing) {
                               Button("Сохранить") {
+                                  server.host = server.host.trimmingCharacters(in: .whitespacesAndNewlines)
+                                  server.username = server.username.trimmingCharacters(in: .whitespacesAndNewlines)
                                   Secrets.set(password, id: server.id)
                                   store.upsert(server)
                                   dismiss()
@@ -687,7 +778,7 @@ jobs:
                                       .strokeBorder(Color.white.opacity(0.08))
                               )
                               .overlay {
-                                  StatusOverlay(ssh: term.ssh) { term.start(server) }
+                                  StatusOverlay(ssh: term.ssh, info: term.authInfo) { term.start(server) }
                               }
                           copyBar
                           keysBar
@@ -823,6 +914,7 @@ jobs:
           }
           struct StatusOverlay: View {
               @ObservedObject var ssh: SSHSession
+              let info: String
               let retry: () -> Void
               var body: some View {
                   switch ssh.state {
@@ -836,10 +928,14 @@ jobs:
                       card {
                           Text("Не удалось подключиться")
                               .font(.system(.headline, design: .rounded))
-                          Text(message)
-                              .font(.system(.caption, design: .monospaced))
+                          Text(friendly(message))
+                              .font(.footnote)
                               .foregroundStyle(.secondary)
-                              .lineLimit(4)
+                              .lineLimit(5)
+                              .multilineTextAlignment(.center)
+                          Text(info)
+                              .font(.system(.caption2, design: .monospaced))
+                              .foregroundStyle(.tertiary)
                               .multilineTextAlignment(.center)
                           Button("Повторить", action: retry)
                               .buttonStyle(.borderedProminent)
@@ -855,6 +951,12 @@ jobs:
                       EmptyView()
                   }
               }
+              private func friendly(_ message: String) -> String {
+                  if message.contains("allAuthenticationOptionsFailed") {
+                      return "Сервер не принял вход. Проверьте логин и пароль или способ входа (пароль или ключ)."
+                  }
+                  return message
+              }
               private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
                   VStack(spacing: 10) {
                       content()
@@ -865,6 +967,73 @@ jobs:
               }
           }
           SWIFTEOF
+
+      - name: Create app icon
+        shell: bash
+        run: |
+          mkdir -p Sources/Assets.xcassets/AppIcon.appiconset
+          cat > Sources/Assets.xcassets/Contents.json <<'JSONEOF'
+          { "info" : { "author" : "xcode", "version" : 1 } }
+          JSONEOF
+          cat > Sources/Assets.xcassets/AppIcon.appiconset/Contents.json <<'JSONEOF'
+          {
+            "images" : [
+              { "filename" : "icon.png", "idiom" : "universal", "platform" : "ios", "size" : "1024x1024" }
+            ],
+            "info" : { "author" : "xcode", "version" : 1 }
+          }
+          JSONEOF
+          cat > make_icon.py <<'PYEOF'
+          import sys
+          from PIL import Image, ImageDraw, ImageFilter
+          S = 2048           # рисуем крупно, потом уменьшаем для гладкости
+          OUT = 1024
+          def lerp(a, b, t):
+              return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+          # фон: вертикальный градиент как в приложении
+          bg = Image.new("RGB", (S, S))
+          px = bg.load()
+          top, bottom = (24, 28, 52), (4, 5, 12)
+          for y in range(S):
+              c = lerp(top, bottom, y / (S - 1))
+              for x in range(S):
+                  px[x, y] = c
+          # мягкое синее свечение
+          glow = Image.new("RGB", (S, S), (0, 0, 0))
+          gd = ImageDraw.Draw(glow)
+          gd.ellipse((S * 0.05, S * 0.02, S * 0.75, S * 0.72), fill=(52, 84, 170))
+          glow = glow.filter(ImageFilter.GaussianBlur(S * 0.16))
+          from PIL import ImageChops
+          bg = ImageChops.add(bg, glow.point(lambda v: int(v * 0.55)))
+          # знак ">_"
+          layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+          d = ImageDraw.Draw(layer)
+          w = int(S * 0.082)
+          def thick_line(p1, p2, color):
+              d.line([p1, p2], fill=color, width=w)
+              r = w // 2
+              for p in (p1, p2):
+                  d.ellipse((p[0] - r, p[1] - r, p[0] + r, p[1] + r), fill=color)
+          white = (236, 242, 255, 255)
+          blue = (107, 158, 255, 255)
+          cx, cy = S * 0.50, S * 0.50
+          a = (S * 0.285, S * 0.345)
+          b = (S * 0.470, S * 0.500)
+          c = (S * 0.285, S * 0.655)
+          thick_line(a, b, white)
+          thick_line(b, c, white)
+          thick_line((S * 0.545, S * 0.655), (S * 0.745, S * 0.655), blue)
+          # лёгкое свечение вокруг знака
+          halo = layer.filter(ImageFilter.GaussianBlur(S * 0.02))
+          base = bg.convert("RGBA")
+          base = Image.alpha_composite(base, Image.blend(Image.new("RGBA", (S, S), (0, 0, 0, 0)), halo, 0.5))
+          base = Image.alpha_composite(base, layer)
+          icon = base.convert("RGB").resize((OUT, OUT), Image.LANCZOS)
+          icon.save(sys.argv[1], "PNG")
+          PYEOF
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet pillow
+          .venv/bin/python make_icon.py Sources/Assets.xcassets/AppIcon.appiconset/icon.png
 
       - name: Install XcodeGen
         run: brew install xcodegen
