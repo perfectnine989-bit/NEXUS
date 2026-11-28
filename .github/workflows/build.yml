@@ -20,7 +20,7 @@ jobs:
           options:
             bundleIdPrefix: com.perfectnine
             deploymentTarget:
-              iOS: "16.0"
+              iOS: "17.0"
           packages:
             SwiftTerm:
               url: https://github.com/migueldeicaza/SwiftTerm
@@ -451,6 +451,18 @@ jobs:
           struct ServerListView: View {
               @EnvironmentObject var store: ServerStore
               @State private var editing: Server?
+              @State private var query = ""
+              private var visible: [Server] {
+                  let sorted = store.servers.sorted {
+                      ($0.name.isEmpty ? $0.host : $0.name).localizedCaseInsensitiveCompare($1.name.isEmpty ? $1.host : $1.name) == .orderedAscending
+                  }
+                  if query.isEmpty { return sorted }
+                  return sorted.filter {
+                      $0.name.localizedCaseInsensitiveContains(query) ||
+                      $0.host.localizedCaseInsensitiveContains(query) ||
+                      $0.username.localizedCaseInsensitiveContains(query)
+                  }
+              }
               var body: some View {
                   ZStack {
                       Backdrop()
@@ -469,11 +481,23 @@ jobs:
                                   }
                                   .padding(.top, 120)
                               }
-                              ForEach(store.servers) { server in
-                                  NavigationLink(value: server) {
-                                      ServerRow(server: server)
+                              ForEach(visible) { server in
+                                  HStack(spacing: 8) {
+                                      NavigationLink(value: server) {
+                                          ServerRow(server: server)
+                                      }
+                                      .buttonStyle(.plain)
+                                      Button {
+                                          editing = server
+                                      } label: {
+                                          Image(systemName: "pencil")
+                                              .font(.system(size: 16))
+                                              .foregroundStyle(.secondary)
+                                              .frame(width: 44, height: 44)
+                                              .glass(22)
+                                      }
+                                      .buttonStyle(.plain)
                                   }
-                                  .buttonStyle(.plain)
                                   .contextMenu {
                                       Button("Изменить") { editing = server }
                                       Button("Удалить", role: .destructive) { store.remove(server) }
@@ -483,7 +507,8 @@ jobs:
                           .padding(16)
                       }
                   }
-                  .navigationTitle("Nexus")
+                  .navigationTitle("Серверы")
+                  .searchable(text: $query, prompt: "Поиск по названию")
                   .toolbarBackground(.hidden, for: .navigationBar)
                   .toolbar {
                       ToolbarItem(placement: .navigationBarTrailing) {
@@ -543,8 +568,14 @@ jobs:
               var body: some View {
                   NavigationStack {
                       Form {
-                          Section("Сервер") {
-                              TextField("Название", text: $server.name)
+                          Section {
+                              TextField("Название (например, Продакшн Vizsell)", text: $server.name)
+                          } header: {
+                              Text("Как называть")
+                          } footer: {
+                              Text("Название показывается в списке вместо IP-адреса.")
+                          }
+                          Section("Подключение") {
                               TextField("Хост или IP", text: $server.host)
                                   .textInputAutocapitalization(.never)
                                   .autocorrectionDisabled()
@@ -565,6 +596,14 @@ jobs:
                               Text("Автозапуск")
                           } footer: {
                               Text("Команда выполнится сразу после входа. Можно оставить пустой.")
+                          }
+                          if store.servers.contains(where: { $0.id == server.id }) {
+                              Section {
+                                  Button("Удалить сервер", role: .destructive) {
+                                      store.remove(server)
+                                      dismiss()
+                                  }
+                              }
                           }
                       }
                       .scrollContentBackground(.hidden)
