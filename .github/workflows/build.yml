@@ -306,8 +306,8 @@ jobs:
               let view = TerminalView(frame: .zero)
               let ssh = SSHSession()
               @Published var toast: String?
-              /// Строки буфера, где пользователь нажимал Enter. Между метками лежит "вывод".
-              private var marks: [Int] = []
+              /// Снимки экрана в моменты, когда пользователь нажимал Enter. Всё, что изменилось после снимка, считается "выводом".
+              private var marks: [[String]] = []
               private var cols = 80
               private var rows = 24
               override init() {
@@ -361,35 +361,57 @@ jobs:
                   }
               }
               // MARK: Копирование вывода
-              private func addMark() {
-                  let t = view.getTerminal()
-                  let row = t.buffer.yBase + t.buffer.y
-                  if marks.last != row {
-                      marks.append(row)
+              private func rtrim(_ s: String) -> String {
+                  var t = Substring(s)
+                  while let l = t.last, l == " " || l == "\t" || l == "\r" {
+                      t = t.dropLast()
                   }
-                  if marks.count > 300 {
+                  return String(t)
+              }
+              /// Весь текст терминала (с историей) в виде строк, без пустого хвоста
+              private func snapshot() -> [String] {
+                  let data = view.getTerminal().getBufferAsData()
+                  let text = String(decoding: data, as: UTF8.self)
+                  var lines = text.components(separatedBy: "\n").map { rtrim($0) }
+                  while let last = lines.last, last.isEmpty {
+                      lines.removeLast()
+                  }
+                  return lines
+              }
+              private func addMark() {
+                  let snap = snapshot()
+                  if marks.last == snap { return }
+                  marks.append(snap)
+                  if marks.count > 8 {
                       marks.removeFirst()
                   }
               }
               /// n = nil → весь буфер, иначе последние n выводов
               func outputText(last n: Int?) -> String {
-                  let t = view.getTerminal()
-                  let endRow = t.buffer.yBase + t.buffer.y
-                  var startRow = 0
+                  let now = snapshot()
+                  var start = 0
                   if let n, !marks.isEmpty {
-                      startRow = marks[max(0, marks.count - n)]
+                      let base = marks[max(0, marks.count - n)]
+                      let limit = min(base.count, now.count)
+                      while start < limit && base[start] == now[start] {
+                          start += 1
+                      }
                   }
-                  let raw = t.getText(
-                      start: Position(col: 0, row: startRow),
-                      end: Position(col: t.cols, row: endRow)
-                  )
-                  let lines = raw.components(separatedBy: "\n").filter { line in
-                      let s = line.trimmingCharacters(in: .whitespaces)
-                      if s.isEmpty { return true }
+                  guard start < now.count else { return "" }
+                  var lines = Array(now[start...]).filter { line in
+                      if line.isEmpty { return true }
                       // выкидываем строки, состоящие только из рамок ╭────╮
-                      return !s.unicodeScalars.allSatisfy { (0x2500...0x257F).contains($0.value) }
+                      return !line.allSatisfy { ch in
+                          ch == " " || ch.unicodeScalars.allSatisfy { (0x2500...0x257F).contains($0.value) }
+                      }
                   }
-                  return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                  while let first = lines.first, first.isEmpty {
+                      lines.removeFirst()
+                  }
+                  while let last = lines.last, last.isEmpty {
+                      lines.removeLast()
+                  }
+                  return lines.joined(separator: "\n")
               }
               func copyOutput(last n: Int?) {
                   let text = outputText(last: n)
