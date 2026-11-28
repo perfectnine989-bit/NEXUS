@@ -1,0 +1,847 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write project files
+        shell: bash
+        run: |
+          mkdir -p Sources
+          cat > project.yml <<'PROJEOF'
+          name: Nexus
+          options:
+            bundleIdPrefix: com.perfectnine
+            deploymentTarget:
+              iOS: "16.0"
+          packages:
+            SwiftTerm:
+              url: https://github.com/migueldeicaza/SwiftTerm
+              from: 1.2.0
+            Citadel:
+              url: https://github.com/orlandos-nl/Citadel
+              from: 0.9.0
+          targets:
+            Nexus:
+              type: application
+              platform: iOS
+              sources:
+                - Sources
+              dependencies:
+                - package: SwiftTerm
+                - package: Citadel
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.perfectnine.nexus
+                  SWIFT_VERSION: "5.0"
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "1"
+                  TARGETED_DEVICE_FAMILY: "1"
+                  GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_KEY_CFBundleDisplayName: Nexus
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+                  INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+                  CODE_SIGNING_ALLOWED: NO
+          PROJEOF
+          cat > Sources/NexusApp.swift <<'SWIFTEOF'
+          import SwiftUI
+          @main
+          struct NexusApp: App {
+              @StateObject private var store = ServerStore()
+              var body: some Scene {
+                  WindowGroup {
+                      NavigationStack {
+                          ServerListView()
+                      }
+                      .environmentObject(store)
+                      .preferredColorScheme(.dark)
+                      .tint(Theme.accent)
+                  }
+              }
+          }
+          SWIFTEOF
+          cat > Sources/Models.swift <<'SWIFTEOF'
+          import SwiftUI
+          import Security
+          // MARK: - Оформление
+          enum Theme {
+              static let accent = Color(red: 0.42, green: 0.62, blue: 1.0)
+              static let top = Color(red: 0.09, green: 0.10, blue: 0.18)
+              static let bottom = Color(red: 0.02, green: 0.02, blue: 0.05)
+          }
+          struct Backdrop: View {
+              var body: some View {
+                  ZStack {
+                      LinearGradient(colors: [Theme.top, Theme.bottom], startPoint: .top, endPoint: .bottom)
+                      Circle()
+                          .fill(Theme.accent.opacity(0.16))
+                          .frame(width: 320, height: 320)
+                          .blur(radius: 90)
+                          .offset(x: -120, y: -260)
+                  }
+                  .ignoresSafeArea()
+              }
+          }
+          struct Glass: ViewModifier {
+              var radius: CGFloat
+              func body(content: Content) -> some View {
+                  content
+                      .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                      .overlay(
+                          RoundedRectangle(cornerRadius: radius, style: .continuous)
+                              .strokeBorder(Color.white.opacity(0.08))
+                      )
+              }
+          }
+          extension View {
+              func glass(_ radius: CGFloat = 22) -> some View {
+                  modifier(Glass(radius: radius))
+              }
+          }
+          // MARK: - Сервер
+          struct Server: Identifiable, Codable, Hashable {
+              var id = UUID()
+              var name = ""
+              var host = ""
+              var port = 22
+              var username = ""
+              var startCommand = ""
+          }
+          final class ServerStore: ObservableObject {
+              @Published var servers: [Server] = [] {
+                  didSet { save() }
+              }
+              private let key = "servers.v1"
+              init() {
+                  if let data = UserDefaults.standard.data(forKey: key),
+                     let list = try? JSONDecoder().decode([Server].self, from: data) {
+                      servers = list
+                  }
+              }
+              func upsert(_ server: Server) {
+                  if let i = servers.firstIndex(where: { $0.id == server.id }) {
+                      servers[i] = server
+                  } else {
+                      servers.append(server)
+                  }
+              }
+              func remove(_ server: Server) {
+                  servers.removeAll { $0.id == server.id }
+              }
+              private func save() {
+                  if let data = try? JSONEncoder().encode(servers) {
+                      UserDefaults.standard.set(data, forKey: key)
+                  }
+              }
+          }
+          // MARK: - Пароли (Keychain, с запасным вариантом для неподписанных сборок)
+          enum Secrets {
+              private static func query(_ id: UUID) -> [String: Any] {
+                  [
+                      kSecClass as String: kSecClassGenericPassword,
+                      kSecAttrService as String: "nexus.ssh",
+                      kSecAttrAccount as String: id.uuidString
+                  ]
+              }
+              static func set(_ password: String, id: UUID) {
+                  SecItemDelete(query(id) as CFDictionary)
+                  var q = query(id)
+                  q[kSecValueData as String] = Data(password.utf8)
+                  if SecItemAdd(q as CFDictionary, nil) != errSecSuccess {
+                      UserDefaults.standard.set(password, forKey: "pw." + id.uuidString)
+                  } else {
+                      UserDefaults.standard.removeObject(forKey: "pw." + id.uuidString)
+                  }
+              }
+              static func get(id: UUID) -> String {
+                  var q = query(id)
+                  q[kSecReturnData as String] = true
+                  q[kSecMatchLimit as String] = kSecMatchLimitOne
+                  var out: AnyObject?
+                  if SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
+                     let data = out as? Data,
+                     let text = String(data: data, encoding: .utf8) {
+                      return text
+                  }
+                  return UserDefaults.standard.string(forKey: "pw." + id.uuidString) ?? ""
+              }
+          }
+          SWIFTEOF
+          cat > Sources/SSHSession.swift <<'SWIFTEOF'
+          import Foundation
+          import Citadel
+          import NIOCore
+          import NIOSSH
+          @MainActor
+          final class SSHSession: ObservableObject {
+              enum State {
+                  case idle, connecting, connected, closed
+                  case failed(String)
+              }
+              enum Msg {
+                  case data([UInt8])
+                  case resize(Int, Int)
+              }
+              @Published var state: State = .idle
+              var onOutput: (([UInt8]) -> Void)?
+              private var task: Task<Void, Never>?
+              private var cont: AsyncStream<Msg>.Continuation?
+              private var client: SSHClient?
+              private var generation = 0
+              private var cols = 80
+              private var rows = 24
+              func connect(host: String, port: Int, user: String, password: String,
+                           startCommand: String, cols: Int, rows: Int) {
+                  disconnect()
+                  generation += 1
+                  let gen = generation
+                  self.cols = cols
+                  self.rows = rows
+                  state = .connecting
+                  var c: AsyncStream<Msg>.Continuation!
+                  let stream = AsyncStream<Msg> { c = $0 }
+                  cont = c
+                  if !startCommand.isEmpty {
+                      c.yield(.data(Array((startCommand + "\r").utf8)))
+                  }
+                  let width = cols
+                  let height = rows
+                  task = Task { [weak self] in
+                      do {
+                          let client = try await SSHClient.connect(
+                              host: host,
+                              port: port,
+                              authenticationMethod: .passwordBased(username: user, password: password),
+                              hostKeyValidator: .acceptAnything(),
+                              reconnect: .never
+                          )
+                          await MainActor.run {
+                              guard let self, self.generation == gen else { return }
+                              self.client = client
+                              self.state = .connected
+                          }
+                          let request = SSHChannelRequestEvent.PseudoTerminalRequest(
+                              wantReply: true,
+                              term: "xterm-256color",
+                              terminalCharacterWidth: width,
+                              terminalRowHeight: height,
+                              terminalPixelWidth: 0,
+                              terminalPixelHeight: 0,
+                              terminalModes: SSHTerminalModes([:])
+                          )
+                          try await client.withPTY(request) { inbound, outbound in
+                              let pump = Task {
+                                  for await message in stream {
+                                      switch message {
+                                      case .data(let bytes):
+                                          try? await outbound.write(ByteBuffer(bytes: bytes))
+                                      case .resize(let c, let r):
+                                          try? await outbound.changeSize(cols: c, rows: r, pixelWidth: 0, pixelHeight: 0)
+                                      }
+                                  }
+                              }
+                              defer { pump.cancel() }
+                              for try await chunk in inbound {
+                                  var buffer: ByteBuffer?
+                                  if case .stdout(let b) = chunk {
+                                      buffer = b
+                                  } else if case .stderr(let b) = chunk {
+                                      buffer = b
+                                  }
+                                  if let buffer {
+                                      let bytes = Array(buffer.readableBytesView)
+                                      await MainActor.run {
+                                          guard let self, self.generation == gen else { return }
+                                          self.onOutput?(bytes)
+                                      }
+                                  }
+                              }
+                          }
+                          await MainActor.run {
+                              guard let self, self.generation == gen else { return }
+                              self.state = .closed
+                          }
+                      } catch {
+                          await MainActor.run {
+                              guard let self, self.generation == gen else { return }
+                              self.state = .failed("\(error)")
+                          }
+                      }
+                  }
+              }
+              func send(_ bytes: [UInt8]) {
+                  cont?.yield(.data(bytes))
+              }
+              func resize(cols: Int, rows: Int) {
+                  self.cols = cols
+                  self.rows = rows
+                  cont?.yield(.resize(cols, rows))
+              }
+              func disconnect() {
+                  cont?.finish()
+                  cont = nil
+                  task?.cancel()
+                  task = nil
+                  if let old = client {
+                      client = nil
+                      Task { try? await old.close() }
+                  }
+              }
+          }
+          SWIFTEOF
+          cat > Sources/Terminal.swift <<'SWIFTEOF'
+          import SwiftUI
+          import UIKit
+          import SwiftTerm
+          @MainActor
+          final class TerminalController: NSObject, ObservableObject, TerminalViewDelegate {
+              let view = TerminalView(frame: .zero)
+              let ssh = SSHSession()
+              @Published var toast: String?
+              /// Строки буфера, где пользователь нажимал Enter. Между метками лежит "вывод".
+              private var marks: [Int] = []
+              private var cols = 80
+              private var rows = 24
+              override init() {
+                  super.init()
+                  view.terminalDelegate = self
+                  view.nativeBackgroundColor = UIColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1)
+                  view.nativeForegroundColor = UIColor(white: 0.92, alpha: 1)
+                  view.font = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+                  view.getTerminal().changeHistorySize(20000)
+                  ssh.onOutput = { [weak self] bytes in
+                      self?.view.feed(byteArray: bytes[...])
+                  }
+              }
+              // MARK: Подключение
+              func start(_ server: Server) {
+                  marks.removeAll()
+                  ssh.connect(
+                      host: server.host,
+                      port: server.port,
+                      user: server.username,
+                      password: Secrets.get(id: server.id),
+                      startCommand: server.startCommand,
+                      cols: cols,
+                      rows: rows
+                  )
+              }
+              func stop() {
+                  ssh.disconnect()
+              }
+              // MARK: Ввод
+              /// Нажатие служебной клавиши (Esc, стрелки, Ctrl+C...)
+              func key(_ bytes: [UInt8]) {
+                  if bytes.contains(13) { addMark() }
+                  ssh.send(bytes)
+              }
+              /// Отправка текста из поля ввода. Многострочный текст вставляется как единый блок.
+              func submit(_ text: String) {
+                  addMark()
+                  var bytes: [UInt8] = []
+                  if text.contains("\n") {
+                      bytes += Array("\u{1B}[200~".utf8)
+                      bytes += Array(text.utf8)
+                      bytes += Array("\u{1B}[201~".utf8)
+                  } else {
+                      bytes += Array(text.utf8)
+                  }
+                  ssh.send(bytes)
+                  Task { [weak self] in
+                      try? await Task.sleep(nanoseconds: 150_000_000)
+                      self?.ssh.send([13])
+                  }
+              }
+              // MARK: Копирование вывода
+              private func addMark() {
+                  let t = view.getTerminal()
+                  let row = t.buffer.yBase + t.buffer.y
+                  if marks.last != row {
+                      marks.append(row)
+                  }
+                  if marks.count > 300 {
+                      marks.removeFirst()
+                  }
+              }
+              /// n = nil → весь буфер, иначе последние n выводов
+              func outputText(last n: Int?) -> String {
+                  let t = view.getTerminal()
+                  let endRow = t.buffer.yBase + t.buffer.y
+                  var startRow = 0
+                  if let n, !marks.isEmpty {
+                      startRow = marks[max(0, marks.count - n)]
+                  }
+                  let raw = t.getText(
+                      start: Position(col: 0, row: startRow),
+                      end: Position(col: t.cols, row: endRow)
+                  )
+                  let lines = raw.components(separatedBy: "\n").filter { line in
+                      let s = line.trimmingCharacters(in: .whitespaces)
+                      if s.isEmpty { return true }
+                      // выкидываем строки, состоящие только из рамок ╭────╮
+                      return !s.unicodeScalars.allSatisfy { (0x2500...0x257F).contains($0.value) }
+                  }
+                  return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+              }
+              func copyOutput(last n: Int?) {
+                  let text = outputText(last: n)
+                  guard !text.isEmpty else {
+                      flash("Пока нечего копировать")
+                      return
+                  }
+                  UIPasteboard.general.string = text
+                  UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                  let chars = text.count
+                  flash("Скопировано: \(chars) симв., около \(max(1, chars / 4)) токенов")
+              }
+              private func flash(_ message: String) {
+                  toast = message
+                  Task { [weak self] in
+                      try? await Task.sleep(nanoseconds: 2_200_000_000)
+                      if self?.toast == message { self?.toast = nil }
+                  }
+              }
+              // MARK: TerminalViewDelegate
+              func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+                  cols = newCols
+                  rows = newRows
+                  ssh.resize(cols: newCols, rows: newRows)
+              }
+              func setTerminalTitle(source: TerminalView, title: String) {}
+              func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+              func send(source: TerminalView, data: ArraySlice<UInt8>) {
+                  if data.contains(13) { addMark() }
+                  ssh.send(Array(data))
+              }
+              func scrolled(source: TerminalView, position: Double) {}
+              func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+                  if let url = URL(string: link) {
+                      UIApplication.shared.open(url)
+                  }
+              }
+              func clipboardCopy(source: TerminalView, content: Data) {
+                  if let text = String(data: content, encoding: .utf8) {
+                      UIPasteboard.general.string = text
+                  }
+              }
+              func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+              func bell(source: TerminalView) {}
+              func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
+          }
+          struct TerminalHost: UIViewRepresentable {
+              let controller: TerminalController
+              func makeUIView(context: Context) -> TerminalView {
+                  controller.view
+              }
+              func updateUIView(_ uiView: TerminalView, context: Context) {}
+          }
+          SWIFTEOF
+          cat > Sources/Screens.swift <<'SWIFTEOF'
+          import SwiftUI
+          import UIKit
+          // MARK: - Список серверов
+          struct ServerListView: View {
+              @EnvironmentObject var store: ServerStore
+              @State private var editing: Server?
+              var body: some View {
+                  ZStack {
+                      Backdrop()
+                      ScrollView {
+                          VStack(spacing: 12) {
+                              if store.servers.isEmpty {
+                                  VStack(spacing: 8) {
+                                      Image(systemName: "server.rack")
+                                          .font(.system(size: 34))
+                                          .foregroundStyle(.secondary)
+                                      Text("Серверов пока нет")
+                                          .font(.system(.headline, design: .rounded))
+                                      Text("Нажмите «+», чтобы добавить первый")
+                                          .font(.footnote)
+                                          .foregroundStyle(.secondary)
+                                  }
+                                  .padding(.top, 120)
+                              }
+                              ForEach(store.servers) { server in
+                                  NavigationLink(value: server) {
+                                      ServerRow(server: server)
+                                  }
+                                  .buttonStyle(.plain)
+                                  .contextMenu {
+                                      Button("Изменить") { editing = server }
+                                      Button("Удалить", role: .destructive) { store.remove(server) }
+                                  }
+                              }
+                          }
+                          .padding(16)
+                      }
+                  }
+                  .navigationTitle("Nexus")
+                  .toolbarBackground(.hidden, for: .navigationBar)
+                  .toolbar {
+                      ToolbarItem(placement: .navigationBarTrailing) {
+                          Button {
+                              editing = Server()
+                          } label: {
+                              Image(systemName: "plus")
+                          }
+                      }
+                  }
+                  .navigationDestination(for: Server.self) { server in
+                      SessionView(server: server)
+                  }
+                  .sheet(item: $editing) { server in
+                      EditServerView(server: server)
+                          .environmentObject(store)
+                  }
+              }
+          }
+          struct ServerRow: View {
+              let server: Server
+              var body: some View {
+                  HStack(spacing: 14) {
+                      ZStack {
+                          RoundedRectangle(cornerRadius: 14, style: .continuous)
+                              .fill(Theme.accent.opacity(0.18))
+                          Image(systemName: "terminal")
+                              .foregroundStyle(Theme.accent)
+                      }
+                      .frame(width: 48, height: 48)
+                      VStack(alignment: .leading, spacing: 3) {
+                          Text(server.name.isEmpty ? server.host : server.name)
+                              .font(.system(.headline, design: .rounded))
+                          Text("\(server.username)@\(server.host)")
+                              .font(.system(.footnote, design: .monospaced))
+                              .foregroundStyle(.secondary)
+                      }
+                      Spacer()
+                      Image(systemName: "chevron.right")
+                          .font(.footnote.weight(.semibold))
+                          .foregroundStyle(.tertiary)
+                  }
+                  .padding(14)
+                  .glass()
+              }
+          }
+          // MARK: - Редактор сервера
+          struct EditServerView: View {
+              @EnvironmentObject var store: ServerStore
+              @Environment(\.dismiss) private var dismiss
+              @State private var server: Server
+              @State private var password: String
+              init(server: Server) {
+                  _server = State(initialValue: server)
+                  _password = State(initialValue: Secrets.get(id: server.id))
+              }
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("Сервер") {
+                              TextField("Название", text: $server.name)
+                              TextField("Хост или IP", text: $server.host)
+                                  .textInputAutocapitalization(.never)
+                                  .autocorrectionDisabled()
+                              TextField("Порт", value: $server.port, format: .number)
+                                  .keyboardType(.numberPad)
+                          }
+                          Section("Вход") {
+                              TextField("Пользователь", text: $server.username)
+                                  .textInputAutocapitalization(.never)
+                                  .autocorrectionDisabled()
+                              SecureField("Пароль", text: $password)
+                          }
+                          Section {
+                              TextField("Например: claude", text: $server.startCommand)
+                                  .textInputAutocapitalization(.never)
+                                  .autocorrectionDisabled()
+                          } header: {
+                              Text("Автозапуск")
+                          } footer: {
+                              Text("Команда выполнится сразу после входа. Можно оставить пустой.")
+                          }
+                      }
+                      .scrollContentBackground(.hidden)
+                      .background(Backdrop())
+                      .navigationTitle(server.host.isEmpty ? "Новый сервер" : "Сервер")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .navigationBarLeading) {
+                              Button("Отмена") { dismiss() }
+                          }
+                          ToolbarItem(placement: .navigationBarTrailing) {
+                              Button("Сохранить") {
+                                  Secrets.set(password, id: server.id)
+                                  store.upsert(server)
+                                  dismiss()
+                              }
+                              .disabled(server.host.isEmpty || server.username.isEmpty)
+                          }
+                      }
+                  }
+              }
+          }
+          // MARK: - Сессия
+          struct QuickKey: Identifiable {
+              let title: String
+              let bytes: [UInt8]
+              var accent = false
+              var id: String { title }
+          }
+          private let quickKeys: [QuickKey] = [
+              QuickKey(title: "claude", bytes: Array("claude\r".utf8), accent: true),
+              QuickKey(title: "codex", bytes: Array("codex\r".utf8), accent: true),
+              QuickKey(title: "Enter", bytes: [13]),
+              QuickKey(title: "Esc", bytes: [27]),
+              QuickKey(title: "Tab", bytes: [9]),
+              QuickKey(title: "Ctrl+C", bytes: [3]),
+              QuickKey(title: "Ctrl+D", bytes: [4]),
+              QuickKey(title: "↑", bytes: [27, 91, 65]),
+              QuickKey(title: "↓", bytes: [27, 91, 66]),
+              QuickKey(title: "←", bytes: [27, 91, 68]),
+              QuickKey(title: "→", bytes: [27, 91, 67]),
+              QuickKey(title: "/", bytes: Array("/".utf8)),
+              QuickKey(title: "|", bytes: Array("|".utf8)),
+              QuickKey(title: "~", bytes: Array("~".utf8)),
+              QuickKey(title: "-", bytes: Array("-".utf8))
+          ]
+          struct SessionView: View {
+              let server: Server
+              @StateObject private var term = TerminalController()
+              @State private var draft = ""
+              var body: some View {
+                  ZStack {
+                      Backdrop()
+                      VStack(spacing: 10) {
+                          TerminalHost(controller: term)
+                              .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                              .overlay(
+                                  RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                      .strokeBorder(Color.white.opacity(0.08))
+                              )
+                              .overlay {
+                                  StatusOverlay(ssh: term.ssh) { term.start(server) }
+                              }
+                          copyBar
+                          keysBar
+                          composer
+                      }
+                      .padding(.horizontal, 12)
+                      .padding(.bottom, 8)
+                  }
+                  .overlay(alignment: .top) {
+                      if let message = term.toast {
+                          Text(message)
+                              .font(.system(.footnote, design: .rounded).weight(.medium))
+                              .padding(.horizontal, 14)
+                              .padding(.vertical, 10)
+                              .glass(18)
+                              .padding(.top, 6)
+                              .transition(.move(edge: .top).combined(with: .opacity))
+                      }
+                  }
+                  .animation(.easeOut(duration: 0.2), value: term.toast)
+                  .navigationTitle(server.name.isEmpty ? server.host : server.name)
+                  .navigationBarTitleDisplayMode(.inline)
+                  .toolbarBackground(.hidden, for: .navigationBar)
+                  .toolbar {
+                      ToolbarItem(placement: .navigationBarTrailing) {
+                          StatusDot(ssh: term.ssh)
+                      }
+                  }
+                  .onAppear { term.start(server) }
+                  .onDisappear { term.stop() }
+              }
+              // Главный элемент: копирование вывода одним нажатием
+              private var copyBar: some View {
+                  HStack(spacing: 8) {
+                      Image(systemName: "doc.on.doc")
+                          .foregroundStyle(Theme.accent)
+                      copyButton("Последний", n: 1)
+                      copyButton("2", n: 2)
+                      copyButton("3", n: 3)
+                      copyButton("5", n: 5)
+                      copyButton("Всё", n: nil)
+                      Spacer(minLength: 0)
+                  }
+                  .padding(.horizontal, 12)
+                  .padding(.vertical, 8)
+                  .glass(20)
+              }
+              private func copyButton(_ title: String, n: Int?) -> some View {
+                  Button {
+                      term.copyOutput(last: n)
+                  } label: {
+                      Text(title)
+                          .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                          .padding(.horizontal, 12)
+                          .padding(.vertical, 7)
+                          .background(Theme.accent.opacity(0.20), in: Capsule())
+                  }
+                  .buttonStyle(.plain)
+              }
+              private var keysBar: some View {
+                  ScrollView(.horizontal, showsIndicators: false) {
+                      HStack(spacing: 8) {
+                          ForEach(quickKeys) { item in
+                              Button {
+                                  term.key(item.bytes)
+                              } label: {
+                                  Text(item.title)
+                                      .font(.system(.footnote, design: .monospaced).weight(.medium))
+                                      .padding(.horizontal, 12)
+                                      .padding(.vertical, 8)
+                                      .background(
+                                          item.accent ? Theme.accent.opacity(0.22) : Color.white.opacity(0.08),
+                                          in: Capsule()
+                                      )
+                              }
+                              .buttonStyle(.plain)
+                          }
+                      }
+                  }
+              }
+              private var composer: some View {
+                  HStack(alignment: .bottom, spacing: 8) {
+                      Button {
+                          if let text = UIPasteboard.general.string {
+                              draft += text
+                          }
+                      } label: {
+                          Image(systemName: "doc.on.clipboard")
+                              .font(.system(size: 17))
+                              .frame(width: 44, height: 44)
+                              .glass(22)
+                      }
+                      .buttonStyle(.plain)
+                      TextField("Промпт или команда", text: $draft, axis: .vertical)
+                          .lineLimit(1...6)
+                          .autocorrectionDisabled()
+                          .padding(.horizontal, 14)
+                          .padding(.vertical, 12)
+                          .glass(22)
+                      Button {
+                          let text = draft
+                          draft = ""
+                          term.submit(text)
+                      } label: {
+                          Image(systemName: "arrow.up")
+                              .font(.system(size: 17, weight: .bold))
+                              .foregroundStyle(.black)
+                              .frame(width: 44, height: 44)
+                              .background(Theme.accent, in: Circle())
+                      }
+                      .buttonStyle(.plain)
+                      .disabled(draft.isEmpty)
+                      .opacity(draft.isEmpty ? 0.4 : 1)
+                  }
+              }
+          }
+          // MARK: - Статус подключения
+          struct StatusDot: View {
+              @ObservedObject var ssh: SSHSession
+              var body: some View {
+                  Circle()
+                      .fill(color)
+                      .frame(width: 10, height: 10)
+              }
+              private var color: Color {
+                  switch ssh.state {
+                  case .connected: return .green
+                  case .connecting: return .orange
+                  case .failed: return .red
+                  default: return .gray
+                  }
+              }
+          }
+          struct StatusOverlay: View {
+              @ObservedObject var ssh: SSHSession
+              let retry: () -> Void
+              var body: some View {
+                  switch ssh.state {
+                  case .connecting:
+                      card {
+                          ProgressView()
+                          Text("Подключаюсь")
+                              .font(.system(.subheadline, design: .rounded))
+                      }
+                  case .failed(let message):
+                      card {
+                          Text("Не удалось подключиться")
+                              .font(.system(.headline, design: .rounded))
+                          Text(message)
+                              .font(.system(.caption, design: .monospaced))
+                              .foregroundStyle(.secondary)
+                              .lineLimit(4)
+                              .multilineTextAlignment(.center)
+                          Button("Повторить", action: retry)
+                              .buttonStyle(.borderedProminent)
+                      }
+                  case .closed:
+                      card {
+                          Text("Сессия завершена")
+                              .font(.system(.headline, design: .rounded))
+                          Button("Подключиться снова", action: retry)
+                              .buttonStyle(.borderedProminent)
+                      }
+                  default:
+                      EmptyView()
+                  }
+              }
+              private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+                  VStack(spacing: 10) {
+                      content()
+                  }
+                  .padding(20)
+                  .frame(maxWidth: 280)
+                  .glass(24)
+              }
+          }
+          SWIFTEOF
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build
+        shell: bash
+        run: |
+          xcodebuild \
+            -project Nexus.xcodeproj \
+            -scheme Nexus \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log
+
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Nexus.app Payload/
+          zip -qr Nexus.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nexus-ipa
+          path: Nexus.ipa
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
