@@ -50,22 +50,71 @@ jobs:
                   INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
                   INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
                   ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+                  INFOPLIST_KEY_NSFaceIDUsageDescription: "Защита доступа к серверам"
                   CODE_SIGNING_ALLOWED: NO
           PROJEOF
           cat > Sources/NexusApp.swift <<'SWIFTEOF'
           import SwiftUI
+          import LocalAuthentication
           @main
           struct NexusApp: App {
               @StateObject private var store = ServerStore()
+              @StateObject private var snippets = SnippetStore()
+              @Environment(\.scenePhase) private var scenePhase
+              @AppStorage("lock.enabled") private var lockEnabled = false
+              @State private var locked = UserDefaults.standard.bool(forKey: "lock.enabled")
               var body: some Scene {
                   WindowGroup {
-                      NavigationStack {
-                          ServerListView()
+                      ZStack {
+                          NavigationStack {
+                              ServerListView()
+                          }
+                          if locked {
+                              LockView { locked = false }
+                          }
                       }
                       .environmentObject(store)
+                      .environmentObject(snippets)
                       .preferredColorScheme(.dark)
                       .tint(Theme.accent)
+                      .onChange(of: scenePhase) { _, phase in
+                          if phase == .background && lockEnabled {
+                              locked = true
+                          }
+                      }
                   }
+              }
+          }
+          struct LockView: View {
+              let onUnlock: () -> Void
+              var body: some View {
+                  ZStack {
+                      Backdrop()
+                      VStack(spacing: 18) {
+                          Image(systemName: "lock.fill")
+                              .font(.system(size: 40))
+                              .foregroundStyle(Theme.accent)
+                          Text("Nexus заблокирован")
+                              .font(.system(.title3, design: .rounded).weight(.semibold))
+                          Button("Разблокировать") {
+                              Task { await authenticate() }
+                          }
+                          .buttonStyle(.borderedProminent)
+                      }
+                  }
+                  .task { await authenticate() }
+              }
+              private func authenticate() async {
+                  let context = LAContext()
+                  var error: NSError?
+                  guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+                      onUnlock()
+                      return
+                  }
+                  do {
+                      let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Доступ к серверам")
+                      if ok { onUnlock() }
+                  } catch {}
               }
           }
           SWIFTEOF
@@ -117,6 +166,56 @@ jobs:
               var username = ""
               var startCommand = ""
               var useKey: Bool? = nil
+              var useTmux: Bool? = nil
+              var group: String? = nil
+          }
+          extension Server {
+              /// Команда, которая входит в постоянную сессию tmux (или создаёт её)
+              var tmuxLine: String {
+                  let cmd = startCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+                  let setup = "tmux -u start-server \\; set -g history-limit 50000 \\; set -g status off \\; new-session -s nexus"
+                  var create = setup
+                  if !cmd.isEmpty {
+                      let escaped = cmd.replacingOccurrences(of: "'", with: "'\\''")
+                      create = setup + " \\; send-keys '" + escaped + "' Enter"
+                  }
+                  return "if command -v tmux >/dev/null 2>&1; then if tmux has-session -t nexus 2>/dev/null; then tmux -u attach -t nexus; else "
+                      + create
+                      + "; fi; else echo 'tmux не установлен: sudo apt install tmux'; fi"
+              }
+          }
+          // MARK: - Шаблоны промптов
+          struct Snippet: Identifiable, Codable, Hashable {
+              var id = UUID()
+              var text: String
+          }
+          final class SnippetStore: ObservableObject {
+              @Published var items: [Snippet] = [] {
+                  didSet { save() }
+              }
+              private let key = "snippets.v1"
+              init() {
+                  if let data = UserDefaults.standard.data(forKey: key),
+                     let list = try? JSONDecoder().decode([Snippet].self, from: data) {
+                      items = list
+                  } else {
+                      items = [
+                          "Продолжай",
+                          "Покажи, что изменилось (git status)",
+                          "Сделай коммит и пуш",
+                          "Объясни ошибку простыми словами"
+                      ].map { Snippet(text: $0) }
+                  }
+              }
+              func add(_ text: String) {
+                  let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                  if !t.isEmpty { items.append(Snippet(text: t)) }
+              }
+              private func save() {
+                  if let data = try? JSONEncoder().encode(items) {
+                      UserDefaults.standard.set(data, forKey: key)
+                  }
+              }
           }
           final class ServerStore: ObservableObject {
               @Published var servers: [Server] = [] {
@@ -322,6 +421,20 @@ jobs:
                       }
                   }
               }
+              var isConnected: Bool {
+                  if case .connected = state { return true }
+                  return false
+              }
+              /// Выполнить команду на сервере отдельным каналом и вернуть её вывод
+              func capture(command: String) async -> String? {
+                  guard let client else { return nil }
+                  do {
+                      let buffer = try await client.executeCommand(command)
+                      return String(buffer: buffer)
+                  } catch {
+                      return nil
+                  }
+              }
               func send(_ bytes: [UInt8]) {
                   cont?.yield(.data(bytes))
               }
@@ -352,10 +465,11 @@ jobs:
               let ssh = SSHSession()
               @Published var toast: String?
               @Published var authInfo = ""
-              /// Снимки экрана в моменты, когда пользователь нажимал Enter. Всё, что изменилось после снимка, считается "выводом".
+              /// Снимки текста в моменты, когда пользователь нажимал Enter. Всё, что изменилось после снимка, считается "выводом".
               private var marks: [[String]] = []
               private var cols = 80
               private var rows = 24
+              private var tmuxEnabled = false
               override init() {
                   super.init()
                   view.terminalDelegate = self
@@ -370,6 +484,7 @@ jobs:
               // MARK: Подключение
               func start(_ server: Server) {
                   marks.removeAll()
+                  tmuxEnabled = server.useTmux ?? false
                   let useKey = server.useKey ?? false
                   let password = Secrets.get(id: server.id)
                   authInfo = useKey
@@ -381,13 +496,25 @@ jobs:
                       user: server.username,
                       password: password,
                       keyData: useKey ? AppKey.privateKeyData() : nil,
-                      startCommand: server.startCommand,
+                      startCommand: tmuxEnabled ? server.tmuxLine : server.startCommand,
                       cols: cols,
                       rows: rows
                   )
               }
+              /// Переподключение: с tmux экран просто перерисуется, без tmux покажем пометку
+              func reconnect(_ server: Server) {
+                  if server.useTmux ?? false {
+                      view.feed(byteArray: Array("\u{1B}c".utf8)[...])
+                  } else {
+                      view.feed(byteArray: Array("\r\n[переподключение]\r\n".utf8)[...])
+                  }
+                  start(server)
+              }
               func stop() {
                   ssh.disconnect()
+              }
+              func setFontSize(_ size: CGFloat) {
+                  view.font = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
               }
               // MARK: Ввод
               /// Нажатие служебной клавиши (Esc, стрелки, Ctrl+C...)
@@ -397,19 +524,20 @@ jobs:
               }
               /// Отправка текста из поля ввода. Многострочный текст вставляется как единый блок.
               func submit(_ text: String) {
-                  addMark()
-                  var bytes: [UInt8] = []
-                  if text.contains("\n") {
-                      bytes += Array("\u{1B}[200~".utf8)
-                      bytes += Array(text.utf8)
-                      bytes += Array("\u{1B}[201~".utf8)
-                  } else {
-                      bytes += Array(text.utf8)
-                  }
-                  ssh.send(bytes)
                   Task { [weak self] in
+                      guard let self else { return }
+                      await self.addMarkNow()
+                      var bytes: [UInt8] = []
+                      if text.contains("\n") {
+                          bytes += Array("\u{1B}[200~".utf8)
+                          bytes += Array(text.utf8)
+                          bytes += Array("\u{1B}[201~".utf8)
+                      } else {
+                          bytes += Array(text.utf8)
+                      }
+                      self.ssh.send(bytes)
                       try? await Task.sleep(nanoseconds: 150_000_000)
-                      self?.ssh.send([13])
+                      self.ssh.send([13])
                   }
               }
               // MARK: Копирование вывода
@@ -420,27 +548,52 @@ jobs:
                   }
                   return String(t)
               }
-              /// Весь текст терминала (с историей) в виде строк, без пустого хвоста
-              private func snapshot() -> [String] {
-                  let data = view.getTerminal().getBufferAsData()
-                  let text = String(decoding: data, as: UTF8.self)
+              private func toLines(_ text: String) -> [String] {
                   var lines = text.components(separatedBy: "\n").map { rtrim($0) }
                   while let last = lines.last, last.isEmpty {
                       lines.removeLast()
                   }
                   return lines
               }
-              private func addMark() {
-                  let snap = snapshot()
+              /// Весь текст локального терминала (с историей)
+              private func localSnapshot() -> [String] {
+                  let data = view.getTerminal().getBufferAsData()
+                  return toLines(String(decoding: data, as: UTF8.self))
+              }
+              /// В режиме tmux берём историю прямо у tmux на сервере
+              private func currentSnapshot() async -> [String] {
+                  if tmuxEnabled,
+                     let text = await ssh.capture(command: "tmux capture-pane -p -J -S -50000 -t nexus") {
+                      return toLines(text)
+                  }
+                  return localSnapshot()
+              }
+              private func appendMark(_ snap: [String]) {
                   if marks.last == snap { return }
                   marks.append(snap)
                   if marks.count > 8 {
                       marks.removeFirst()
                   }
               }
+              private func addMark() {
+                  if tmuxEnabled {
+                      Task { [weak self] in
+                          await self?.addMarkNow()
+                      }
+                  } else {
+                      appendMark(localSnapshot())
+                  }
+              }
+              private func addMarkNow() async {
+                  if tmuxEnabled {
+                      appendMark(await currentSnapshot())
+                  } else {
+                      appendMark(localSnapshot())
+                  }
+              }
               /// n = nil → весь буфер, иначе последние n выводов
-              func outputText(last n: Int?) -> String {
-                  let now = snapshot()
+              func outputText(last n: Int?) async -> String {
+                  let now = await currentSnapshot()
                   var start = 0
                   if let n, !marks.isEmpty {
                       let base = marks[max(0, marks.count - n)]
@@ -466,15 +619,18 @@ jobs:
                   return lines.joined(separator: "\n")
               }
               func copyOutput(last n: Int?) {
-                  let text = outputText(last: n)
-                  guard !text.isEmpty else {
-                      flash("Пока нечего копировать")
-                      return
+                  Task { [weak self] in
+                      guard let self else { return }
+                      let text = await self.outputText(last: n)
+                      guard !text.isEmpty else {
+                          self.flash("Пока нечего копировать")
+                          return
+                      }
+                      UIPasteboard.general.string = text
+                      UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                      let chars = text.count
+                      self.flash("Скопировано: \(chars) симв., около \(max(1, chars / 4)) токенов")
                   }
-                  UIPasteboard.general.string = text
-                  UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                  let chars = text.count
-                  flash("Скопировано: \(chars) симв., около \(max(1, chars / 4)) токенов")
               }
               private func flash(_ message: String) {
                   toast = message
@@ -522,26 +678,49 @@ jobs:
           import SwiftUI
           import UIKit
           // MARK: - Список серверов
+          struct ServerGroup: Identifiable {
+              let name: String
+              let servers: [Server]
+              var id: String { name }
+          }
           struct ServerListView: View {
               @EnvironmentObject var store: ServerStore
+              @AppStorage("lock.enabled") private var lockEnabled = false
               @State private var editing: Server?
               @State private var query = ""
+              private func title(_ s: Server) -> String {
+                  s.name.isEmpty ? s.host : s.name
+              }
               private var visible: [Server] {
                   let sorted = store.servers.sorted {
-                      ($0.name.isEmpty ? $0.host : $0.name).localizedCaseInsensitiveCompare($1.name.isEmpty ? $1.host : $1.name) == .orderedAscending
+                      title($0).localizedCaseInsensitiveCompare(title($1)) == .orderedAscending
                   }
                   if query.isEmpty { return sorted }
                   return sorted.filter {
                       $0.name.localizedCaseInsensitiveContains(query) ||
                       $0.host.localizedCaseInsensitiveContains(query) ||
-                      $0.username.localizedCaseInsensitiveContains(query)
+                      $0.username.localizedCaseInsensitiveContains(query) ||
+                      ($0.group ?? "").localizedCaseInsensitiveContains(query)
                   }
+              }
+              private var groups: [ServerGroup] {
+                  let dict = Dictionary(grouping: visible) {
+                      ($0.group ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                  }
+                  let names = dict.keys.sorted { a, b in
+                      if a.isEmpty != b.isEmpty { return !a.isEmpty }
+                      return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+                  }
+                  return names.map { ServerGroup(name: $0, servers: dict[$0] ?? []) }
+              }
+              private var showHeaders: Bool {
+                  groups.contains { !$0.name.isEmpty }
               }
               var body: some View {
                   ZStack {
                       Backdrop()
                       ScrollView {
-                          VStack(spacing: 12) {
+                          VStack(alignment: .leading, spacing: 12) {
                               if store.servers.isEmpty {
                                   VStack(spacing: 8) {
                                       Image(systemName: "server.rack")
@@ -553,28 +732,21 @@ jobs:
                                           .font(.footnote)
                                           .foregroundStyle(.secondary)
                                   }
+                                  .frame(maxWidth: .infinity)
                                   .padding(.top, 120)
                               }
-                              ForEach(visible) { server in
-                                  HStack(spacing: 8) {
-                                      NavigationLink(value: server) {
-                                          ServerRow(server: server)
-                                      }
-                                      .buttonStyle(.plain)
-                                      Button {
-                                          editing = server
-                                      } label: {
-                                          Image(systemName: "pencil")
-                                              .font(.system(size: 16))
+                              ForEach(groups) { group in
+                                  VStack(alignment: .leading, spacing: 10) {
+                                      if showHeaders {
+                                          Text(group.name.isEmpty ? "Без группы" : group.name)
+                                              .font(.system(.footnote, design: .rounded).weight(.semibold))
                                               .foregroundStyle(.secondary)
-                                              .frame(width: 44, height: 44)
-                                              .glass(22)
+                                              .padding(.leading, 6)
+                                              .padding(.top, 6)
                                       }
-                                      .buttonStyle(.plain)
-                                  }
-                                  .contextMenu {
-                                      Button("Изменить") { editing = server }
-                                      Button("Удалить", role: .destructive) { store.remove(server) }
+                                      ForEach(group.servers) { server in
+                                          serverRow(server)
+                                      }
                                   }
                               }
                           }
@@ -585,6 +757,13 @@ jobs:
                   .searchable(text: $query, prompt: "Поиск по названию")
                   .toolbarBackground(.hidden, for: .navigationBar)
                   .toolbar {
+                      ToolbarItem(placement: .navigationBarLeading) {
+                          Menu {
+                              Toggle("Блокировка Face ID", isOn: $lockEnabled)
+                          } label: {
+                              Image(systemName: "gearshape")
+                          }
+                      }
                       ToolbarItem(placement: .navigationBarTrailing) {
                           Button {
                               editing = Server()
@@ -599,6 +778,28 @@ jobs:
                   .sheet(item: $editing) { server in
                       EditServerView(server: server)
                           .environmentObject(store)
+                  }
+              }
+              private func serverRow(_ server: Server) -> some View {
+                  HStack(spacing: 8) {
+                      NavigationLink(value: server) {
+                          ServerRow(server: server)
+                      }
+                      .buttonStyle(.plain)
+                      Button {
+                          editing = server
+                      } label: {
+                          Image(systemName: "pencil")
+                              .font(.system(size: 16))
+                              .foregroundStyle(.secondary)
+                              .frame(width: 44, height: 44)
+                              .glass(22)
+                      }
+                      .buttonStyle(.plain)
+                  }
+                  .contextMenu {
+                      Button("Изменить") { editing = server }
+                      Button("Удалить", role: .destructive) { store.remove(server) }
                   }
               }
           }
@@ -616,7 +817,7 @@ jobs:
                       VStack(alignment: .leading, spacing: 3) {
                           Text(server.name.isEmpty ? server.host : server.name)
                               .font(.system(.headline, design: .rounded))
-                          Text("\(server.username)@\(server.host)")
+                          Text("\(server.username)@\(server.host)" + ((server.useTmux ?? false) ? " · tmux" : ""))
                               .font(.system(.footnote, design: .monospaced))
                               .foregroundStyle(.secondary)
                       }
@@ -641,6 +842,9 @@ jobs:
                   _server = State(initialValue: server)
                   _password = State(initialValue: Secrets.get(id: server.id))
               }
+              private var existingGroups: [String] {
+                  Array(Set(store.servers.compactMap { $0.group }.filter { !$0.isEmpty })).sorted()
+              }
               var body: some View {
                   NavigationStack {
                       Form {
@@ -650,6 +854,21 @@ jobs:
                               Text("Как называть")
                           } footer: {
                               Text("Название показывается в списке вместо IP-адреса.")
+                          }
+                          Section {
+                              TextField("Группа (необязательно)", text: Binding(
+                                  get: { server.group ?? "" },
+                                  set: { server.group = $0 }
+                              ))
+                              if !existingGroups.isEmpty {
+                                  Menu("Выбрать из существующих") {
+                                      ForEach(existingGroups, id: \.self) { name in
+                                          Button(name) { server.group = name }
+                                      }
+                                  }
+                              }
+                          } header: {
+                              Text("Группа")
                           }
                           Section("Подключение") {
                               TextField("Хост или IP", text: $server.host)
@@ -700,13 +919,17 @@ jobs:
                               }
                           }
                           Section {
-                              TextField("Например: claude", text: $server.startCommand)
+                              Toggle("Постоянная сессия (tmux)", isOn: Binding(
+                                  get: { server.useTmux ?? false },
+                                  set: { server.useTmux = $0 }
+                              ))
+                              TextField("Автозапуск, например: claude", text: $server.startCommand)
                                   .textInputAutocapitalization(.never)
                                   .autocorrectionDisabled()
                           } header: {
-                              Text("Автозапуск")
+                              Text("Сессия")
                           } footer: {
-                              Text("Команда выполнится сразу после входа. Можно оставить пустой.")
+                              Text("tmux хранит сессию на сервере: если связь оборвётся, Claude Code продолжит работать, а при возвращении вы увидите всё как было. На сервере должен быть установлен tmux. Автозапуск выполнится при создании новой сессии.")
                           }
                           if store.servers.contains(where: { $0.id == server.id }) {
                               Section {
@@ -729,6 +952,7 @@ jobs:
                               Button("Сохранить") {
                                   server.host = server.host.trimmingCharacters(in: .whitespacesAndNewlines)
                                   server.username = server.username.trimmingCharacters(in: .whitespacesAndNewlines)
+                                  server.group = (server.group ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                                   Secrets.set(password, id: server.id)
                                   store.upsert(server)
                                   dismiss()
@@ -746,7 +970,7 @@ jobs:
               var accent = false
               var id: String { title }
           }
-          private let quickKeys: [QuickKey] = [
+          private let baseKeys: [QuickKey] = [
               QuickKey(title: "claude", bytes: Array("claude\r".utf8), accent: true),
               QuickKey(title: "codex", bytes: Array("codex\r".utf8), accent: true),
               QuickKey(title: "Enter", bytes: [13]),
@@ -763,10 +987,29 @@ jobs:
               QuickKey(title: "~", bytes: Array("~".utf8)),
               QuickKey(title: "-", bytes: Array("-".utf8))
           ]
+          private func keys(tmux: Bool) -> [QuickKey] {
+              var list = baseKeys
+              if tmux {
+                  // Ctrl+B [ включает режим прокрутки в tmux, PgUp/PgDn листают, q выходит
+                  let extra = [
+                      QuickKey(title: "Прокрутка", bytes: [2, 91], accent: true),
+                      QuickKey(title: "PgUp", bytes: [27, 91, 53, 126]),
+                      QuickKey(title: "PgDn", bytes: [27, 91, 54, 126]),
+                      QuickKey(title: "q", bytes: Array("q".utf8))
+                  ]
+                  list.insert(contentsOf: extra, at: 2)
+              }
+              return list
+          }
           struct SessionView: View {
               let server: Server
               @StateObject private var term = TerminalController()
+              @EnvironmentObject var snippets: SnippetStore
+              @Environment(\.scenePhase) private var scenePhase
+              @AppStorage("font.size") private var fontSize: Double = 12.5
               @State private var draft = ""
+              @State private var showSnippets = false
+              @State private var leftAt: Date?
               var body: some View {
                   ZStack {
                       Backdrop()
@@ -778,7 +1021,7 @@ jobs:
                                       .strokeBorder(Color.white.opacity(0.08))
                               )
                               .overlay {
-                                  StatusOverlay(ssh: term.ssh, info: term.authInfo) { term.start(server) }
+                                  StatusOverlay(ssh: term.ssh, info: term.authInfo) { term.reconnect(server) }
                               }
                           copyBar
                           keysBar
@@ -804,11 +1047,59 @@ jobs:
                   .toolbarBackground(.hidden, for: .navigationBar)
                   .toolbar {
                       ToolbarItem(placement: .navigationBarTrailing) {
-                          StatusDot(ssh: term.ssh)
+                          HStack(spacing: 14) {
+                              StatusDot(ssh: term.ssh)
+                              Menu {
+                                  Button("Переподключиться", systemImage: "arrow.clockwise") {
+                                      term.reconnect(server)
+                                  }
+                                  Button("Шрифт крупнее", systemImage: "textformat.size.larger") {
+                                      fontSize = min(fontSize + 1, 24)
+                                  }
+                                  Button("Шрифт мельче", systemImage: "textformat.size.smaller") {
+                                      fontSize = max(fontSize - 1, 9)
+                                  }
+                              } label: {
+                                  Image(systemName: "ellipsis.circle")
+                              }
+                          }
                       }
                   }
-                  .onAppear { term.start(server) }
-                  .onDisappear { term.stop() }
+                  .onAppear {
+                      UIApplication.shared.isIdleTimerDisabled = true
+                      term.setFontSize(CGFloat(fontSize))
+                      term.start(server)
+                  }
+                  .onDisappear {
+                      UIApplication.shared.isIdleTimerDisabled = false
+                      term.stop()
+                  }
+                  .onChange(of: fontSize) { _, size in
+                      term.setFontSize(CGFloat(size))
+                  }
+                  .onChange(of: scenePhase) { _, phase in
+                      if phase == .background {
+                          leftAt = Date()
+                      } else if phase == .active, let left = leftAt {
+                          leftAt = nil
+                          let away = Date().timeIntervalSince(left)
+                          let tmux = server.useTmux ?? false
+                          if (tmux && away > 2) || !term.ssh.isConnected {
+                              term.reconnect(server)
+                          }
+                      }
+                  }
+                  .sheet(isPresented: $showSnippets) {
+                      SnippetsView(
+                          onInsert: { text in
+                              draft = draft.isEmpty ? text : draft + "\n" + text
+                          },
+                          onSend: { text in
+                              term.submit(text)
+                          }
+                      )
+                      .environmentObject(snippets)
+                  }
               }
               // Главный элемент: копирование вывода одним нажатием
               private var copyBar: some View {
@@ -841,7 +1132,7 @@ jobs:
               private var keysBar: some View {
                   ScrollView(.horizontal, showsIndicators: false) {
                       HStack(spacing: 8) {
-                          ForEach(quickKeys) { item in
+                          ForEach(keys(tmux: server.useTmux ?? false)) { item in
                               Button {
                                   term.key(item.bytes)
                               } label: {
@@ -861,6 +1152,15 @@ jobs:
               }
               private var composer: some View {
                   HStack(alignment: .bottom, spacing: 8) {
+                      Button {
+                          showSnippets = true
+                      } label: {
+                          Image(systemName: "bolt.fill")
+                              .font(.system(size: 16))
+                              .frame(width: 44, height: 44)
+                              .glass(22)
+                      }
+                      .buttonStyle(.plain)
                       Button {
                           if let text = UIPasteboard.general.string {
                               draft += text
@@ -893,6 +1193,71 @@ jobs:
                       .disabled(draft.isEmpty)
                       .opacity(draft.isEmpty ? 0.4 : 1)
                   }
+              }
+          }
+          // MARK: - Шаблоны
+          struct SnippetsView: View {
+              @EnvironmentObject var snippets: SnippetStore
+              @Environment(\.dismiss) private var dismiss
+              let onInsert: (String) -> Void
+              let onSend: (String) -> Void
+              @State private var newText = ""
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          Section {
+                              HStack {
+                                  TextField("Новый шаблон", text: $newText, axis: .vertical)
+                                  Button {
+                                      snippets.add(newText)
+                                      newText = ""
+                                  } label: {
+                                      Image(systemName: "plus.circle.fill")
+                                          .font(.system(size: 22))
+                                  }
+                                  .buttonStyle(.borderless)
+                                  .disabled(newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                              }
+                          }
+                          Section {
+                              ForEach(snippets.items) { item in
+                                  HStack {
+                                      Text(item.text)
+                                          .lineLimit(2)
+                                      Spacer()
+                                      Button {
+                                          onSend(item.text)
+                                          dismiss()
+                                      } label: {
+                                          Image(systemName: "paperplane.fill")
+                                              .foregroundStyle(Theme.accent)
+                                      }
+                                      .buttonStyle(.borderless)
+                                  }
+                                  .contentShape(Rectangle())
+                                  .onTapGesture {
+                                      onInsert(item.text)
+                                      dismiss()
+                                  }
+                              }
+                              .onDelete { offsets in
+                                  snippets.items.remove(atOffsets: offsets)
+                              }
+                          } header: {
+                              Text("Нажмите, чтобы вставить в поле. Самолётик отправляет сразу. Смахните влево, чтобы удалить.")
+                          }
+                      }
+                      .scrollContentBackground(.hidden)
+                      .background(Backdrop())
+                      .navigationTitle("Шаблоны")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .navigationBarTrailing) {
+                              Button("Готово") { dismiss() }
+                          }
+                      }
+                  }
+                  .presentationDetents([.medium, .large])
               }
           }
           // MARK: - Статус подключения
