@@ -6,6 +6,8 @@ import NIOCore
 import NIOSSH
 
 // Trust on first use: no manual key entry, but reject unexpected key changes.
+private enum NexusHostTrustError: Error { case changedHostKey }
+
 private final class NexusHostTrust: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
     private static let lock = NSLock()
     private let storageKey: String
@@ -46,7 +48,7 @@ private final class NexusHostTrust: NIOSSHClientServerAuthenticationDelegate, @u
         if accepted {
             validationCompletePromise.succeed(())
         } else {
-            validationCompletePromise.fail(InvalidHostKey())
+            validationCompletePromise.fail(NexusHostTrustError.changedHostKey)
         }
     }
 }
