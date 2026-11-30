@@ -5,6 +5,53 @@ import Citadel
 import NIOCore
 import NIOSSH
 
+// Trust on first use: no manual key entry, but reject unexpected key changes.
+private final class NexusHostTrust: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
+    private static let lock = NSLock()
+    private let storageKey: String
+    private let legacyKey: String
+    private var mismatch = false
+
+    init(server: Server) {
+        let endpoint = server.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        storageKey = "codex.hostpin.v2." + endpoint + ":" + String(server.port)
+        legacyKey = "codex.hostkey." + server.id.uuidString
+    }
+
+    var rejectedChangedKey: Bool {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        return mismatch
+    }
+
+    func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
+        Self.lock.lock()
+        let defaults = UserDefaults.standard
+        let saved = defaults.string(forKey: storageKey)
+        let legacy = defaults.string(forKey: legacyKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expected = saved ?? ((legacy?.isEmpty == false) ? legacy : nil)
+        let accepted: Bool
+        if let expected {
+            accepted = (try? NIOSSHPublicKey(openSSHPublicKey: expected)) == hostKey
+        } else {
+            accepted = true
+        }
+        if accepted {
+            defaults.set(String(openSSHPublicKey: hostKey), forKey: storageKey)
+            defaults.removeObject(forKey: legacyKey)
+        } else {
+            mismatch = true
+        }
+        Self.lock.unlock()
+        if accepted {
+            validationCompletePromise.succeed(())
+        } else {
+            validationCompletePromise.fail(InvalidHostKey())
+        }
+    }
+}
+
+
 private struct NexusMessage: Identifiable {
     let id: String
     let role: String
@@ -38,7 +85,6 @@ private final class NexusCodex: ObservableObject {
     @Published var status = "Не подключено"
     @Published var error: String?
     @Published var cwd = ""
-    @Published var hostKey = ""
     @Published var models: [NexusModel] = []
     @Published var model = ""
     @Published var effort = ""
@@ -73,17 +119,12 @@ private final class NexusCodex: ObservableObject {
         guard currentServer == nil else { return }
         currentServer = server
         cwd = UserDefaults.standard.string(forKey: "codex.cwd." + server.id.uuidString) ?? ""
-        hostKey = UserDefaults.standard.string(forKey: "codex.hostkey." + server.id.uuidString) ?? ""
-        if !hostKey.isEmpty { connect(server) }
+        connect(server)
     }
     func connect(_ server: Server) {
         disconnect()
         currentServer = server
-        guard let key = try? NIOSSHPublicKey(openSSHPublicKey: hostKey.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            error = "Укажите проверенный публичный SSH-ключ сервера в настройках Codex."
-            return
-        }
-        UserDefaults.standard.set(hostKey, forKey: "codex.hostkey." + server.id.uuidString)
+        let hostTrust = NexusHostTrust(server: server)
         error = nil; connecting = true; status = "SSH · подключение"; buffer = Data()
         let gen = generation
         var method: SSHAuthenticationMethod = .passwordBased(username: server.username, password: Secrets.get(id: server.id))
@@ -100,7 +141,7 @@ private final class NexusCodex: ObservableObject {
         task = Task { [weak self] in
             do {
                 let client = try await SSHClient.connect(host: server.host, port: server.port, authenticationMethod: auth,
-                    hostKeyValidator: .trustedKeys([key]), reconnect: .never)
+                    hostKeyValidator: .custom(hostTrust), reconnect: .never)
                 guard let self, self.generation == gen, !Task.isCancelled else { try? await client.close(); return }
                 self.ssh = client
                 self.status = "Codex · инициализация"
@@ -115,7 +156,7 @@ private final class NexusCodex: ObservableObject {
                     defer { writer.cancel() }
                     await MainActor.run {
                         guard self.generation == gen else { return }
-                        self.request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.1"], "capabilities": NSNull()])
+                        self.request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.1.1"], "capabilities": NSNull()])
                     }
                     for try await chunk in inbound {
                         switch chunk {
@@ -140,13 +181,13 @@ private final class NexusCodex: ObservableObject {
                 }
             } catch {
                 guard let self, self.generation == gen else { return }
-                self.fail("SSH / Codex: \(error)")
+                self.fail(hostTrust.rejectedChangedKey ? "Ключ SSH-сервера изменился. Подключение заблокировано. Проверьте сервер у провайдера." : "SSH / Codex: \(error)")
             }
         }
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 20_000_000_000)
             guard let self, self.generation == gen, self.connecting else { return }
-            self.fail("Нет ответа от Codex. Проверьте установку, SSH-ключ и авторизацию.")
+            self.fail("Нет ответа от Codex. Проверьте установку Codex, SSH и авторизацию.")
         }
     }
     func disconnect() {
@@ -389,7 +430,6 @@ struct CodexChatView: View {
     @State private var showHistory = false
     @State private var showSettings = false
     @State private var showWriteWarning = false
-    @State private var reconnect = false
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -441,15 +481,13 @@ struct CodexChatView: View {
                 }
             }
         }
-        .task { chat.load(server); if chat.hostKey.isEmpty { showSettings = true } }
+        .task { chat.load(server) }
         .onDisappear { chat.disconnect() }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, !chat.connected, !chat.connecting, !chat.hostKey.isEmpty { chat.connect(server) }
+            if phase == .active, !chat.connected, !chat.connecting { chat.connect(server) }
         }
         .sheet(isPresented: $showHistory) { history }
-        .sheet(isPresented: $showSettings, onDismiss: {
-            if reconnect || (!chat.connected && !chat.hostKey.isEmpty) { reconnect = false; chat.connect(server) }
-        }) { settings }
+        .sheet(isPresented: $showSettings) { settings }
     }
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -511,11 +549,6 @@ struct CodexChatView: View {
     private var settings: some View {
         NavigationStack {
             Form {
-                Section("SSH · проверка сервера") {
-                    TextField("ssh-ed25519 AAAA…", text: $chat.hostKey, axis: .vertical).lineLimit(2...4).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .onChange(of: chat.hostKey) { _, _ in reconnect = true }
-                    Text("Один раз скопируйте публичный ключ хоста из доверенной консоли провайдера: cat /etc/ssh/ssh_host_ed25519_key.pub. Это не приватный ключ и не пароль.").font(.caption)
-                }
                 Section("Рабочая папка на сервере") {
                     TextField("/var/www/project", text: $chat.cwd).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Text("Укажите конкретную директорию проекта. Не используйте / или /root.").font(.caption)
