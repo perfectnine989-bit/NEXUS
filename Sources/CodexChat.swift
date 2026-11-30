@@ -185,7 +185,125 @@ private final class NexusCodex: ObservableObject {
                     done
                   fi
                 ) 9>"$dir/start.lock" || exit 1
-                exec codex app-server proxy --sock "$sock"
+                # Bridge newline-delimited JSON on SSH to WebSocket text frames on the private socket.
+                exec python3 -u -c '
+                import base64, hashlib, os, socket, struct, sys, threading
+                MAX = 16 * 1024 * 1024
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(10)
+                s.connect(sys.argv[1])
+                reader = s.makefile("rb")
+                key = base64.b64encode(os.urandom(16)).decode("ascii")
+                req = ("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                       "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                       "Sec-WebSocket-Key: " + key + "\r\n\r\n")
+                s.sendall(req.encode("ascii"))
+                status = reader.readline(8192)
+                if not status.startswith(b"HTTP/1.1 101 "):
+                    raise RuntimeError("Codex websocket handshake failed: " + repr(status))
+                headers = {}
+                for _ in range(100):
+                    line = reader.readline(8192)
+                    if line == b"\r\n":
+                        break
+                    if not line or b":" not in line:
+                        raise RuntimeError("Invalid websocket handshake")
+                    name, value = line.split(b":", 1)
+                    headers[name.strip().lower()] = value.strip()
+                else:
+                    raise RuntimeError("Too many websocket headers")
+                expected = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest())
+                if headers.get(b"sec-websocket-accept") != expected:
+                    raise RuntimeError("Invalid websocket accept")
+                s.settimeout(None)
+                lock = threading.Lock()
+                def frame(op, data=b""):
+                    n = len(data)
+                    if n > MAX:
+                        raise RuntimeError("Websocket message too large")
+                    if n < 126:
+                        length = bytes([0x80 | n])
+                    elif n <= 65535:
+                        length = b"\xfe" + struct.pack("!H", n)
+                    else:
+                        length = b"\xff" + struct.pack("!Q", n)
+                    mask = os.urandom(4)
+                    masked = bytes(x ^ mask[i % 4] for i, x in enumerate(data))
+                    with lock:
+                        s.sendall(bytes([0x80 | op]) + length + mask + masked)
+                def pump():
+                    try:
+                        while True:
+                            line = sys.stdin.buffer.readline(MAX + 1)
+                            if not line:
+                                break
+                            if len(line) > MAX:
+                                raise RuntimeError("SSH input message too large")
+                            data = line.rstrip(b"\r\n")
+                            if data:
+                                frame(1, data)
+                    except Exception as e:
+                        print("Nexus input: " + str(e), file=sys.stderr)
+                    finally:
+                        try:
+                            frame(8)
+                        except Exception:
+                            pass
+                        try:
+                            s.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                def exact(n):
+                    data = reader.read(n)
+                    if len(data) != n:
+                        raise EOFError("Codex websocket disconnected")
+                    return data
+                threading.Thread(target=pump, daemon=True).start()
+                fragments = bytearray()
+                fragmented = False
+                try:
+                    while True:
+                        first, second = exact(2)
+                        fin, op = bool(first & 128), first & 15
+                        if first & 112 or second & 128:
+                            raise RuntimeError("Unexpected websocket flags")
+                        size = second & 127
+                        if size == 126:
+                            size = struct.unpack("!H", exact(2))[0]
+                        elif size == 127:
+                            size = struct.unpack("!Q", exact(8))[0]
+                        if size > MAX or (op >= 8 and (size > 125 or not fin)):
+                            raise RuntimeError("Invalid websocket frame size")
+                        data = exact(size)
+                        if op == 8:
+                            try:
+                                frame(8, data)
+                            except OSError:
+                                pass
+                            break
+                        if op == 9:
+                            frame(10, data)
+                            continue
+                        if op == 10:
+                            continue
+                        if op == 1 and not fragmented:
+                            fragments = bytearray(data)
+                        elif op == 0 and fragmented:
+                            fragments.extend(data)
+                        else:
+                            raise RuntimeError("Unexpected websocket frame type")
+                        if len(fragments) > MAX:
+                            raise RuntimeError("Websocket message too large")
+                        fragmented = not fin
+                        if fin:
+                            sys.stdout.buffer.write(fragments + b"\n")
+                            sys.stdout.buffer.flush()
+                            fragments.clear()
+                except EOFError as e:
+                    print(str(e), file=sys.stderr)
+                finally:
+                    s.close()
+                ' "$sock"
                 """#
                 try await client.withExec(command) { inbound, outbound in
                     let writer = Task {
@@ -205,7 +323,7 @@ private final class NexusCodex: ObservableObject {
                     defer { writer.cancel() }
                     await MainActor.run {
                         guard self.generation == gen else { return }
-                        self.request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.1.2"], "capabilities": NSNull()])
+                        self.request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.1.3"], "capabilities": NSNull()])
                     }
                     for try await chunk in inbound {
                         switch chunk {
