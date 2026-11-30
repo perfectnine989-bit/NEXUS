@@ -110,6 +110,8 @@ private final class NexusCodex: ObservableObject {
     private var savedThread: String?
     private var userEntryID: String?
     private var currentServer: Server?
+    private var reconnectAttempts = 0
+    private var lastStderr = ""
 
     var selectedModel: NexusModel? { models.first { $0.id == model } }
     var canSend: Bool {
@@ -121,10 +123,13 @@ private final class NexusCodex: ObservableObject {
         guard currentServer == nil else { return }
         currentServer = server
         cwd = UserDefaults.standard.string(forKey: "codex.cwd." + server.id.uuidString) ?? ""
+        savedThread = UserDefaults.standard.string(forKey: "codex.thread." + server.id.uuidString)
         connect(server)
     }
-    func connect(_ server: Server) {
+    func connect(_ server: Server, automatic: Bool = false) {
         disconnect()
+        if !automatic { reconnectAttempts = 0 }
+        lastStderr = ""
         currentServer = server
         let hostTrust = NexusHostTrust(server: server)
         error = nil; connecting = true; status = "SSH · подключение"; buffer = Data()
@@ -147,18 +152,60 @@ private final class NexusCodex: ObservableObject {
                 guard let self, self.generation == gen, !Task.isCancelled else { try? await client.close(); return }
                 self.ssh = client
                 self.status = "Codex · инициализация"
-                // SSH exec, no PTY and no network listener. User prompts are JSON, not shell code.
-                let command = #"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.npm-global/bin:$PATH"; if command -v codex >/dev/null 2>&1; then exec codex app-server --listen stdio://; else echo 'Codex not found in PATH' >&2; exit 127; fi"#
+                // Private Unix socket. The app-server outlives the SSH proxy; no public port.
+                // Serialize startup to avoid racing two phone connections. Never replay a prompt.
+                let command = #"""
+                export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.npm-global/bin:$PATH"
+                command -v codex >/dev/null 2>&1 || { echo 'Codex not found in PATH' >&2; exit 127; }
+                command -v python3 >/dev/null 2>&1 || { echo 'python3 is required for local socket checks' >&2; exit 127; }
+                command -v flock >/dev/null 2>&1 || { echo 'flock is required for local socket startup' >&2; exit 127; }
+                umask 077
+                dir="$HOME/.codex/nexus-transport"
+                mkdir -p "$dir" && chmod 700 "$dir" || exit 1
+                sock="$dir/control.sock"
+                probe() {
+                  python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect(sys.argv[1]); s.close()' "$sock" >/dev/null 2>&1
+                }
+                (
+                  flock -x 9 || exit 1
+                  if ! probe; then
+                    if [ -e "$sock" ]; then
+                      [ -S "$sock" ] || { echo 'Unexpected control socket path' >&2; exit 1; }
+                      rm -f "$sock" || exit 1
+                    fi
+                    nohup codex app-server --listen "unix://$sock" </dev/null >"$dir/server.log" 2>&1 9>&- &
+                    i=0
+                    until probe; do
+                      i=$((i+1))
+                      if [ "$i" -ge 60 ]; then
+                        echo 'Nexus app-server failed to start; inspect ~/.codex/nexus-transport/server.log' >&2
+                        exit 1
+                      fi
+                      sleep 0.25
+                    done
+                  fi
+                ) 9>"$dir/start.lock" || exit 1
+                exec codex app-server proxy --sock "$sock"
+                """#
                 try await client.withExec(command) { inbound, outbound in
                     let writer = Task {
-                        for await data in stream {
-                            try await outbound.write(ByteBuffer(bytes: Array(data)))
+                        do {
+                            for await data in stream {
+                                try await outbound.write(ByteBuffer(bytes: Array(data)))
+                            }
+                        } catch {
+                            if !Task.isCancelled {
+                                await MainActor.run {
+                                    guard self.generation == gen else { return }
+                                    self.transportLost("SSH: \(error)", retry: self.connected || automatic)
+                                }
+                            }
                         }
                     }
                     defer { writer.cancel() }
                     await MainActor.run {
                         guard self.generation == gen else { return }
-                        self.request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.1.1"], "capabilities": NSNull()])
+                        self.request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.1.2"], "capabilities": NSNull()])
                     }
                     for try await chunk in inbound {
                         switch chunk {
@@ -172,24 +219,29 @@ private final class NexusCodex: ObservableObject {
                             let text = String(decoding: bytes.readableBytesView, as: UTF8.self)
                             await MainActor.run {
                                 guard self.generation == gen else { return }
-                                if !self.connected { self.status = String(text.prefix(300)) }
+                                self.lastStderr = String((self.lastStderr + text).suffix(1200))
+                                if !self.connected { self.status = String(text.prefix(160)) }
                             }
                         }
                     }
                 }
                 try? await client.close()
                 if self.generation == gen {
-                    self.fail(self.connected ? "SSH отключён. Переподключитесь для восстановления диалога." : "Codex завершился до инициализации: " + self.status)
+                    self.transportLost(self.connected ? "SSH-канал закрыт" : "Codex завершился до инициализации", retry: self.connected || automatic)
                 }
             } catch {
                 guard let self, self.generation == gen else { return }
-                self.fail(hostTrust.rejectedChangedKey ? "Ключ SSH-сервера изменился. Подключение заблокировано. Проверьте сервер у провайдера." : "SSH / Codex: \(error)")
+                if hostTrust.rejectedChangedKey {
+                    self.fail("Ключ SSH-сервера изменился. Подключение заблокировано. Проверьте сервер у провайдера.")
+                } else {
+                    self.transportLost("SSH / Codex: \(error)", retry: self.connected || automatic)
+                }
             }
         }
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            try? await Task.sleep(nanoseconds: 40_000_000_000)
             guard let self, self.generation == gen, self.connecting else { return }
-            self.fail("Нет ответа от Codex. Проверьте установку Codex, SSH и авторизацию.")
+            self.transportLost("Нет ответа от Codex. Проверьте установку Codex, SSH и авторизацию.", retry: automatic)
         }
     }
     func disconnect() {
@@ -204,6 +256,21 @@ private final class NexusCodex: ObservableObject {
     }
     private func fail(_ message: String) {
         disconnect(); error = message; status = "Ошибка соединения"
+    }
+    private func transportLost(_ message: String, retry: Bool) {
+        let detail = lastStderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let full = detail.isEmpty ? message : message + "\n" + detail
+        fail(full)
+        guard retry, reconnectAttempts < 3, let server = currentServer else { return }
+        reconnectAttempts += 1
+        let attempt = reconnectAttempts
+        let gen = generation
+        status = "Переподключение \(attempt)/3"
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
+            guard let self, self.generation == gen, !self.connected, !self.connecting else { return }
+            self.connect(server, automatic: true)
+        }
     }
     private func sendObject(_ object: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: object) else { error = "Ошибка JSON"; return }
@@ -233,7 +300,10 @@ private final class NexusCodex: ObservableObject {
             let msg = e["message"] as? String ?? "Неизвестная ошибка"
             if method == "initialize" { fail(msg); return }
             if method == "account/rateLimits/read" { limits = "Лимиты недоступны"; return }
-            if method == "thread/resume" { threadID = nil; savedThread = nil }
+            if method == "thread/resume" {
+                threadID = nil; savedThread = nil
+                if let server = currentServer { UserDefaults.standard.removeObject(forKey: "codex.thread." + server.id.uuidString) }
+            }
             if ["thread/resume", "thread/start", "turn/start"].contains(method) {
                 busy = false; queuedPrompt = nil; status = "Ошибка задачи"
             }
@@ -244,6 +314,12 @@ private final class NexusCodex: ObservableObject {
         case "initialize":
             sendObject(["method": "initialized"])
             connecting = false; connected = true; status = "Подключено"
+            let gen = generation
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+                guard let self, self.generation == gen, self.connected else { return }
+                self.reconnectAttempts = 0
+            }
             request("model/list", ["limit": 100]); refreshHistory(); request("account/rateLimits/read")
             if let savedThread { resume(savedThread) }
         case "model/list":
@@ -269,17 +345,24 @@ private final class NexusCodex: ObservableObject {
                 busy = false; queuedPrompt = nil; error = "Нет ID диалога"; return
             }
             threadID = id; savedThread = id; cwd = t["cwd"] as? String ?? cwd
+            if let server = currentServer { UserDefaults.standard.set(id, forKey: "codex.thread." + server.id.uuidString) }
+            var active = false
             if method == "thread/resume" {
-                messages.removeAll()
-                for turn in t["turns"] as? [[String: Any]] ?? [] {
-                    for item in turn["items"] as? [[String: Any]] ?? [] { render(item) }
+                let turns = t["turns"] as? [[String: Any]] ?? []
+                if !turns.isEmpty {
+                    messages.removeAll()
+                    for turn in turns {
+                        for item in turn["items"] as? [[String: Any]] ?? [] { render(item) }
+                    }
                 }
+                active = (t["status"] as? [String: Any])?["type"] as? String == "active"
+                turnID = active ? turns.last(where: { $0["status"] as? String == "inProgress" })?["id"] as? String : nil
                 if let m = r["model"] as? String { model = m }
                 if let e = r["reasoningEffort"] as? String { effort = e }
-                status = "Диалог восстановлен"
+                status = active ? "Codex продолжает работу…" : "Диалог восстановлен"
             }
             if let prompt = queuedPrompt { queuedPrompt = nil; startTurn(prompt) }
-            else { busy = false }
+            else { busy = active }
         case "turn/start":
             if busy, let t = r["turn"] as? [String: Any] { turnID = t["id"] as? String }
         case "account/rateLimits/read":
@@ -309,7 +392,7 @@ private final class NexusCodex: ObservableObject {
         case "item/started", "item/completed":
             if let item = p["item"] as? [String: Any] { render(item) }
         case "turn/completed":
-            busy = false; turnID = nil; userEntryID = nil; approvals.removeAll(); approval = nil
+            busy = false; turnID = nil; userEntryID = nil; approvals.removeAll(); approval = nil; reconnectAttempts = 0
             let t = p["turn"] as? [String: Any] ?? [:]
             let state = t["status"] as? String ?? "completed"
             status = state == "completed" ? "Готово" : "Задача: \(state)"
@@ -385,12 +468,16 @@ private final class NexusCodex: ObservableObject {
     }
     func resume(_ id: String) {
         guard connected, !busy else { return }
+        if savedThread != id { messages.removeAll() }
         busy = true; threadID = id; status = "Загрузка истории"
-        request("thread/resume", ["threadId": id, "sandbox": "read-only", "approvalPolicy": "on-request", "approvalsReviewer": "user"])
+        // Do not override settings of an already running turn on reattach.
+        // Every new turn explicitly sets the local read/write and approval policy.
+        request("thread/resume", ["threadId": id])
     }
     func newChat() {
         guard !busy else { return }
         threadID = nil; savedThread = nil; messages = []; error = nil; userEntryID = nil
+        if let server = currentServer { UserDefaults.standard.removeObject(forKey: "codex.thread." + server.id.uuidString) }
         status = connected ? "Новый диалог" : "Не подключено"
     }
     func send(_ prompt: String) {
