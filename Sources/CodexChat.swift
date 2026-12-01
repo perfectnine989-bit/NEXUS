@@ -81,6 +81,15 @@ private struct NexusApproval: Identifiable {
 
 @MainActor
 private final class NexusCodex: ObservableObject {
+    // Keep chat state when SwiftUI recreates a screen during calls or navigation.
+    private static var sessions: [String: NexusCodex] = [:]
+    static func session(for server: Server) -> NexusCodex {
+        let key = server.id.uuidString + "|" + server.host + "|" + String(server.port) + "|" + server.username
+        if let existing = sessions[key] { return existing }
+        let chat = NexusCodex()
+        sessions[key] = chat
+        return chat
+    }
     @Published var connected = false
     @Published var connecting = false
     @Published var busy = false
@@ -115,21 +124,38 @@ private final class NexusCodex: ObservableObject {
     private var currentServer: Server?
     private var reconnectAttempts = 0
     private var lastStderr = ""
+    private var relaySession = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    private var relayEpoch: String?
+    private var lastEventSeq = 0
+    private var nextWrite = 0
+    private var outbox: [Int: Data] = [:]
+    private var initialized = false
+    private var relayReady = false
+    private var wantsConnection = false
 
     var selectedModel: NexusModel? { models.first { $0.id == model } }
     var canSend: Bool {
         let path = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = (path as NSString).standardizingPath
-        return connected && !busy && path.hasPrefix("/") && !["/", "/root", "/home"].contains(normalized)
+        return connected && relayReady && !busy && path.hasPrefix("/") && !["/", "/root", "/home"].contains(normalized)
     }
     func load(_ server: Server) {
-        guard currentServer == nil else { return }
+        if currentServer == nil {
+            cwd = UserDefaults.standard.string(forKey: "codex.cwd." + server.id.uuidString) ?? ""
+            savedThread = UserDefaults.standard.string(forKey: "codex.thread." + server.id.uuidString)
+        }
         currentServer = server
-        cwd = UserDefaults.standard.string(forKey: "codex.cwd." + server.id.uuidString) ?? ""
-        savedThread = UserDefaults.standard.string(forKey: "codex.thread." + server.id.uuidString)
-        connect(server)
+        wantsConnection = true
+        if !connected && !connecting { connect(server) }
+    }
+    func suspend() {
+        wantsConnection = false
+        disconnect()
+        error = nil
+        status = "Связь приостановлена"
     }
     func connect(_ server: Server, automatic: Bool = false) {
+        wantsConnection = true
         disconnect()
         if !automatic { reconnectAttempts = 0 }
         lastStderr = ""
@@ -158,8 +184,20 @@ private final class NexusCodex: ObservableObject {
                 guard let self, self.generation == gen, !Task.isCancelled else { try? await client.close(); return }
                 self.ssh = client
                 self.status = "Codex · инициализация"
-                // Use the known-working native JSONL stdio transport.
-                let command = #"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.npm-global/bin:$PATH"; if command -v codex >/dev/null 2>&1; then exec codex app-server --listen stdio://; else echo 'Codex not found in PATH' >&2; exit 127; fi"#
+                // The relay keeps the same native Codex stdio process alive across SSH connections.
+                // All arguments interpolated here are base64, hex identifiers or integers.
+                let command = #"""
+                export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.npm-global/bin:$PATH"
+                command -v codex >/dev/null 2>&1 || { echo 'Codex not found in PATH' >&2; exit 127; }
+                command -v python3 >/dev/null 2>&1 || { echo 'Python 3 is required' >&2; exit 127; }
+                umask 077
+                dir="$HOME/.codex/nexus-relay-v2"
+                mkdir -p "$dir" && chmod 700 "$dir" || exit 1
+                tmp=$(mktemp "$dir/relay.XXXXXX") || exit 1
+                if ! printf %s '\#(NexusRelayPayload.base64)' | base64 -d >"$tmp"; then rm -f "$tmp"; exit 1; fi
+                mv -f "$tmp" "$dir/relay-v1.py" || exit 1
+                exec python3 -u "$dir/relay-v1.py" attach \#(self.relaySession) \#(self.lastEventSeq) \#(self.relayEpoch ?? "-")
+                """#
                 try await client.withExec(command) { inbound, outbound in
                     let writer = Task {
                         do {
@@ -170,16 +208,12 @@ private final class NexusCodex: ObservableObject {
                             if !Task.isCancelled {
                                 await MainActor.run {
                                     guard self.generation == gen else { return }
-                                    self.transportLost("SSH: \(error)", retry: self.connected || automatic)
+                                    self.transportLost("SSH: \(error)", retry: self.wantsConnection)
                                 }
                             }
                         }
                     }
                     defer { writer.cancel() }
-                    await MainActor.run {
-                        guard self.generation == gen else { return }
-                        self.request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.1.4"], "capabilities": NSNull()])
-                    }
                     for try await chunk in inbound {
                         switch chunk {
                         case .stdout(let bytes):
@@ -200,21 +234,21 @@ private final class NexusCodex: ObservableObject {
                 }
                 try? await client.close()
                 if self.generation == gen {
-                    self.transportLost(self.connected ? "SSH-канал закрыт" : "Codex завершился до инициализации", retry: self.connected || automatic)
+                    self.transportLost(self.connected ? "SSH-канал закрыт" : "Codex завершился до инициализации", retry: self.wantsConnection)
                 }
             } catch {
                 guard let self, self.generation == gen else { return }
                 if hostTrust.rejectedChangedKey {
                     self.fail("Ключ SSH-сервера изменился. Подключение заблокировано. Проверьте сервер у провайдера.")
                 } else {
-                    self.transportLost("SSH / Codex: \(error)", retry: self.connected || automatic)
+                    self.transportLost("SSH / Codex: \(error)", retry: self.wantsConnection)
                 }
             }
         }
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 40_000_000_000)
             guard let self, self.generation == gen, self.connecting else { return }
-            self.transportLost("Нет ответа от Codex. Проверьте установку Codex, SSH и авторизацию.", retry: automatic)
+            self.transportLost("Нет ответа от Codex. Проверьте установку Codex, SSH и авторизацию.", retry: self.wantsConnection)
         }
     }
     func disconnect() {
@@ -222,9 +256,9 @@ private final class NexusCodex: ObservableObject {
         pipe?.finish(); pipe = nil
         task?.cancel(); task = nil
         if let ssh { Task { try? await ssh.close() } }
-        ssh = nil; connected = false; connecting = false; busy = false
-        pending.removeAll(); approvals.removeAll(); approval = nil
-        queuedPrompt = nil; turnID = nil; threadID = nil; userEntryID = nil
+        ssh = nil; connected = false; connecting = false; relayReady = false
+        buffer = Data()
+        // Do not discard in-flight requests, approvals, messages or turn state on a transport loss.
         status = "Не подключено"
         modelStatus = "Нет соединения"
     }
@@ -236,20 +270,86 @@ private final class NexusCodex: ObservableObject {
         let detail = lastStderr.trimmingCharacters(in: .whitespacesAndNewlines)
         let full = detail.isEmpty ? message : message + "\n" + detail
         fail(full)
-        guard retry, reconnectAttempts < 3, let server = currentServer else { return }
+        guard retry, wantsConnection, reconnectAttempts < 3, let server = currentServer else { return }
         reconnectAttempts += 1
         let attempt = reconnectAttempts
         let gen = generation
-        status = "Переподключение \(attempt)/3"
+        status = "Восстановление связи \(attempt)/3"
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
-            guard let self, self.generation == gen, !self.connected, !self.connecting else { return }
+            guard let self, self.generation == gen, self.wantsConnection, !self.connected, !self.connecting else { return }
             self.connect(server, automatic: true)
         }
     }
     private func sendObject(_ object: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: object) else { error = "Ошибка JSON"; return }
-        var line = data; line.append(10); pipe?.yield(line)
+        let number = nextWrite + 1
+        let wrapper: [String: Any] = ["nexus": "write", "write": number, "message": object]
+        guard let data = try? JSONSerialization.data(withJSONObject: wrapper) else { error = "Ошибка JSON"; return }
+        var line = data; line.append(10)
+        nextWrite = number
+        outbox[number] = line
+        if relayReady { pipe?.yield(line) }
+    }
+    private func acknowledge(_ number: Int) {
+        for key in Array(outbox.keys) where key <= number { outbox.removeValue(forKey: key) }
+    }
+    private func clearRelayState() {
+        relayEpoch = nil; lastEventSeq = 0; nextWrite = 0; outbox.removeAll()
+        initialized = false; relayReady = false
+        pending.removeAll(); approvals.removeAll(); approval = nil
+        queuedPrompt = nil; turnID = nil; threadID = nil; userEntryID = nil; busy = false
+    }
+    private func receiveRelay(_ obj: [String: Any]) {
+        switch obj["nexus"] as? String {
+        case "attached":
+            guard let epoch = obj["epoch"] as? String,
+                  epoch.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else {
+                fail("Некорректный идентификатор серверного сеанса"); return
+            }
+            if obj["reset"] as? Bool == true || relayEpoch != epoch {
+                let interrupted = relayEpoch != nil && busy
+                clearRelayState()
+                if interrupted { error = "Процесс Codex был перезапущен. Предыдущая задача не отправляется повторно." }
+            }
+            relayEpoch = epoch
+            if let number = obj["received"] as? Int { acknowledge(number) }
+            status = "Синхронизация диалога…"
+        case "ready":
+            guard relayEpoch != nil else { fail("Нет серверного сеанса"); return }
+            relayReady = true
+            for key in outbox.keys.sorted() {
+                if let line = outbox[key] { pipe?.yield(line) }
+            }
+            if initialized {
+                connected = true; connecting = false; reconnectAttempts = 0
+                status = busy ? "Codex работает…" : "Подключено"
+                modelStatus = models.isEmpty ? "Загрузка моделей…" : "Доступно моделей: \(models.count)"
+                if models.isEmpty { refreshModels() }
+            } else if !pending.values.contains("initialize") {
+                request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.2.0"], "capabilities": NSNull()])
+            }
+        case "event", "ack":
+            guard let seq = obj["seq"] as? Int else { return }
+            if seq <= lastEventSeq { return }
+            guard seq == lastEventSeq + 1 else {
+                transportLost("Пропущены события Codex. Восстанавливаем соединение.", retry: wantsConnection)
+                return
+            }
+            lastEventSeq = seq
+            if obj["nexus"] as? String == "ack", let number = obj["write"] as? Int {
+                acknowledge(number)
+            } else if let message = obj["message"] as? [String: Any] {
+                handle(message)
+            }
+        case "gap":
+            clearRelayState()
+            relaySession = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            fail("Старый сеанс недоступен. Переподключитесь для загрузки истории. Задание не будет отправлено заново.")
+        case "closed":
+            transportLost(obj["reason"] as? String ?? "Codex завершился", retry: wantsConnection)
+        default:
+            fail("Неизвестный ответ серверного транспорта")
+        }
     }
     private func request(_ method: String, _ params: [String: Any] = [:]) {
         nextID += 1; pending[nextID] = method
@@ -288,11 +388,14 @@ private final class NexusCodex: ObservableObject {
         UserDefaults.standard.set(cwd, forKey: "codex.cwd." + server.id.uuidString)
     }
     private func receive(_ data: Data) {
+        let gen = generation
         buffer.append(data)
-        while let end = buffer.firstIndex(of: 10) {
+        while gen == generation, let end = buffer.firstIndex(of: 10) {
             let line = Data(buffer[..<end]); buffer.removeSubrange(...end)
-            guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
-            handle(obj)
+            guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+                fail("Повреждённый ответ серверного транспорта"); return
+            }
+            receiveRelay(obj)
         }
         if buffer.count > 16_000_000 { fail("Слишком большой ответ Codex") }
     }
@@ -320,6 +423,7 @@ private final class NexusCodex: ObservableObject {
         let r = obj["result"] as? [String: Any] ?? [:]
         switch method {
         case "initialize":
+            initialized = true
             sendObject(["method": "initialized"])
             connecting = false; connected = true; status = "Подключено"
             let gen = generation
@@ -461,7 +565,7 @@ private final class NexusCodex: ObservableObject {
         if approval == nil { approval = a } else { approvals.append(a) }
     }
     func decide(_ accept: Bool) {
-        guard let a = approval else { return }
+        guard connected, relayReady, let a = approval else { return }
         sendObject(["id": a.rpcID, "result": ["decision": accept && a.canApprove ? "accept" : "decline"]])
         approval = approvals.isEmpty ? nil : approvals.removeFirst()
     }
@@ -518,15 +622,21 @@ private final class NexusCodex: ObservableObject {
         request("turn/start", p); status = "Codex работает…"
     }
     func interrupt() {
-        guard let threadID, let turnID else { return }
+        guard connected, relayReady, let threadID, let turnID else { return }
         request("turn/interrupt", ["threadId": threadID, "turnId": turnID]); status = "Остановка…"
     }
-    var canInterrupt: Bool { turnID != nil }
+    var canInterrupt: Bool { connected && relayReady && turnID != nil }
 }
 
+@MainActor
 struct CodexChatView: View {
     let server: Server
-    @StateObject private var chat = NexusCodex()
+    @StateObject private var chat: NexusCodex
+
+    init(server: Server) {
+        self.server = server
+        _chat = StateObject(wrappedValue: NexusCodex.session(for: server))
+    }
     @State private var draft = ""
     @State private var showHistory = false
     @State private var showSettings = false
@@ -562,9 +672,9 @@ struct CodexChatView: View {
                     Text(a.title).font(.headline)
                     ScrollView { Text(a.details.isEmpty ? "Недостаточно данных для подтверждения." : a.details).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
                     HStack {
-                        Button("Отклонить", role: .destructive) { chat.decide(false) }.buttonStyle(.bordered)
+                        Button("Отклонить", role: .destructive) { chat.decide(false) }.buttonStyle(.bordered).disabled(!chat.connected)
                         Spacer()
-                        Button("Разрешить один раз") { chat.decide(true) }.buttonStyle(.borderedProminent).disabled(!a.canApprove)
+                        Button("Разрешить один раз") { chat.decide(true) }.buttonStyle(.borderedProminent).disabled(!a.canApprove || !chat.connected)
                     }
                 }.padding(12).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16)).padding(.horizontal)
             }
@@ -577,15 +687,16 @@ struct CodexChatView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack {
                     Button { showHistory = true; chat.refreshHistory() } label: { Image(systemName: "clock.arrow.circlepath") }.disabled(chat.busy || !chat.connected)
-                    Button { chat.newChat() } label: { Image(systemName: "square.and.pencil") }.disabled(chat.busy)
+                    Button { chat.newChat() } label: { Image(systemName: "square.and.pencil") }.disabled(chat.busy || !chat.connected)
                     Button { showSettings = true } label: { Image(systemName: "slider.horizontal.3") }
                 }
             }
         }
-        .task { chat.load(server) }
-        .onDisappear { chat.disconnect() }
+        .onAppear { if scenePhase == .active { chat.load(server) } }
+        .onDisappear { chat.suspend() }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, !chat.connected, !chat.connecting { chat.connect(server) }
+            if phase == .active { chat.load(server) }
+            else if phase == .inactive || phase == .background { chat.suspend() }
         }
         .sheet(isPresented: $showHistory) { history }
         .sheet(isPresented: $showSettings) { settings }

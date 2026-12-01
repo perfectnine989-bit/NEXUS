@@ -11,10 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test Codex reconnect relay
+        run: python3 Tools/test_relay.py
+
       - name: Write project files
         shell: bash
         run: |
           mkdir -p Sources
+          python3 -c 'import base64; from pathlib import Path; payload=base64.b64encode(Path("Tools/nexus_relay.py").read_bytes()).decode(); Path("Sources/NexusRelayPayload.swift").write_text("enum NexusRelayPayload { static let base64 = \""+payload+"\" }\n")'
           cat > project.yml <<'PROJEOF'
           name: Nexus
           options:
@@ -41,8 +45,8 @@ jobs:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.perfectnine.nexus
                   SWIFT_VERSION: "5.0"
-                  MARKETING_VERSION: "1.1.4"
-                  CURRENT_PROJECT_VERSION: "7"
+                  MARKETING_VERSION: "1.2.0"
+                  CURRENT_PROJECT_VERSION: "8"
                   TARGETED_DEVICE_FAMILY: "1"
                   GENERATE_INFOPLIST_FILE: YES
                   INFOPLIST_KEY_CFBundleDisplayName: Nexus
