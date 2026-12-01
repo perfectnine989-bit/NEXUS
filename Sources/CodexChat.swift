@@ -88,6 +88,9 @@ private final class NexusCodex: ObservableObject {
     @Published var error: String?
     @Published var cwd = ""
     @Published var models: [NexusModel] = []
+    @Published var modelStatus = "Ожидание подключения"
+    @Published var modelError: String?
+    private var modelAttempts = 0
     @Published var model = ""
     @Published var effort = ""
     @Published var readOnly = true
@@ -130,6 +133,9 @@ private final class NexusCodex: ObservableObject {
         disconnect()
         if !automatic { reconnectAttempts = 0 }
         lastStderr = ""
+        modelAttempts = 0
+        modelStatus = "Подключение к Codex…"
+        modelError = nil
         currentServer = server
         let hostTrust = NexusHostTrust(server: server)
         error = nil; connecting = true; status = "SSH · подключение"; buffer = Data()
@@ -152,159 +158,8 @@ private final class NexusCodex: ObservableObject {
                 guard let self, self.generation == gen, !Task.isCancelled else { try? await client.close(); return }
                 self.ssh = client
                 self.status = "Codex · инициализация"
-                // Private Unix socket. The app-server outlives the SSH proxy; no public port.
-                // Serialize startup to avoid racing two phone connections. Never replay a prompt.
-                let command = #"""
-                export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.npm-global/bin:$PATH"
-                command -v codex >/dev/null 2>&1 || { echo 'Codex not found in PATH' >&2; exit 127; }
-                command -v python3 >/dev/null 2>&1 || { echo 'python3 is required for local socket checks' >&2; exit 127; }
-                command -v flock >/dev/null 2>&1 || { echo 'flock is required for local socket startup' >&2; exit 127; }
-                umask 077
-                dir="$HOME/.codex/nexus-transport"
-                mkdir -p "$dir" && chmod 700 "$dir" || exit 1
-                sock="$dir/control.sock"
-                probe() {
-                  python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect(sys.argv[1]); s.close()' "$sock" >/dev/null 2>&1
-                }
-                (
-                  flock -x 9 || exit 1
-                  if ! probe; then
-                    if [ -e "$sock" ]; then
-                      [ -S "$sock" ] || { echo 'Unexpected control socket path' >&2; exit 1; }
-                      rm -f "$sock" || exit 1
-                    fi
-                    nohup codex app-server --listen "unix://$sock" </dev/null >"$dir/server.log" 2>&1 9>&- &
-                    i=0
-                    until probe; do
-                      i=$((i+1))
-                      if [ "$i" -ge 60 ]; then
-                        echo 'Nexus app-server failed to start; inspect ~/.codex/nexus-transport/server.log' >&2
-                        exit 1
-                      fi
-                      sleep 0.25
-                    done
-                  fi
-                ) 9>"$dir/start.lock" || exit 1
-                # Bridge newline-delimited JSON on SSH to WebSocket text frames on the private socket.
-                exec python3 -u -c '
-                import base64, hashlib, os, socket, struct, sys, threading
-                MAX = 16 * 1024 * 1024
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.settimeout(10)
-                s.connect(sys.argv[1])
-                reader = s.makefile("rb")
-                key = base64.b64encode(os.urandom(16)).decode("ascii")
-                req = ("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
-                       "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-                       "Sec-WebSocket-Key: " + key + "\r\n\r\n")
-                s.sendall(req.encode("ascii"))
-                status = reader.readline(8192)
-                if not status.startswith(b"HTTP/1.1 101 "):
-                    raise RuntimeError("Codex websocket handshake failed: " + repr(status))
-                headers = {}
-                for _ in range(100):
-                    line = reader.readline(8192)
-                    if line == b"\r\n":
-                        break
-                    if not line or b":" not in line:
-                        raise RuntimeError("Invalid websocket handshake")
-                    name, value = line.split(b":", 1)
-                    headers[name.strip().lower()] = value.strip()
-                else:
-                    raise RuntimeError("Too many websocket headers")
-                expected = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest())
-                if headers.get(b"sec-websocket-accept") != expected:
-                    raise RuntimeError("Invalid websocket accept")
-                s.settimeout(None)
-                lock = threading.Lock()
-                def frame(op, data=b""):
-                    n = len(data)
-                    if n > MAX:
-                        raise RuntimeError("Websocket message too large")
-                    if n < 126:
-                        length = bytes([0x80 | n])
-                    elif n <= 65535:
-                        length = b"\xfe" + struct.pack("!H", n)
-                    else:
-                        length = b"\xff" + struct.pack("!Q", n)
-                    mask = os.urandom(4)
-                    masked = bytes(x ^ mask[i % 4] for i, x in enumerate(data))
-                    with lock:
-                        s.sendall(bytes([0x80 | op]) + length + mask + masked)
-                def pump():
-                    try:
-                        while True:
-                            line = sys.stdin.buffer.readline(MAX + 1)
-                            if not line:
-                                break
-                            if len(line) > MAX:
-                                raise RuntimeError("SSH input message too large")
-                            data = line.rstrip(b"\r\n")
-                            if data:
-                                frame(1, data)
-                    except Exception as e:
-                        print("Nexus input: " + str(e), file=sys.stderr)
-                    finally:
-                        try:
-                            frame(8)
-                        except Exception:
-                            pass
-                        try:
-                            s.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                def exact(n):
-                    data = reader.read(n)
-                    if len(data) != n:
-                        raise EOFError("Codex websocket disconnected")
-                    return data
-                threading.Thread(target=pump, daemon=True).start()
-                fragments = bytearray()
-                fragmented = False
-                try:
-                    while True:
-                        first, second = exact(2)
-                        fin, op = bool(first & 128), first & 15
-                        if first & 112 or second & 128:
-                            raise RuntimeError("Unexpected websocket flags")
-                        size = second & 127
-                        if size == 126:
-                            size = struct.unpack("!H", exact(2))[0]
-                        elif size == 127:
-                            size = struct.unpack("!Q", exact(8))[0]
-                        if size > MAX or (op >= 8 and (size > 125 or not fin)):
-                            raise RuntimeError("Invalid websocket frame size")
-                        data = exact(size)
-                        if op == 8:
-                            try:
-                                frame(8, data)
-                            except OSError:
-                                pass
-                            break
-                        if op == 9:
-                            frame(10, data)
-                            continue
-                        if op == 10:
-                            continue
-                        if op == 1 and not fragmented:
-                            fragments = bytearray(data)
-                        elif op == 0 and fragmented:
-                            fragments.extend(data)
-                        else:
-                            raise RuntimeError("Unexpected websocket frame type")
-                        if len(fragments) > MAX:
-                            raise RuntimeError("Websocket message too large")
-                        fragmented = not fin
-                        if fin:
-                            sys.stdout.buffer.write(fragments + b"\n")
-                            sys.stdout.buffer.flush()
-                            fragments.clear()
-                except EOFError as e:
-                    print(str(e), file=sys.stderr)
-                finally:
-                    s.close()
-                ' "$sock"
-                """#
+                // Use the known-working native JSONL stdio transport.
+                let command = #"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.npm-global/bin:$PATH"; if command -v codex >/dev/null 2>&1; then exec codex app-server --listen stdio://; else echo 'Codex not found in PATH' >&2; exit 127; fi"#
                 try await client.withExec(command) { inbound, outbound in
                     let writer = Task {
                         do {
@@ -323,7 +178,7 @@ private final class NexusCodex: ObservableObject {
                     defer { writer.cancel() }
                     await MainActor.run {
                         guard self.generation == gen else { return }
-                        self.request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.1.3"], "capabilities": NSNull()])
+                        self.request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.1.4"], "capabilities": NSNull()])
                     }
                     for try await chunk in inbound {
                         switch chunk {
@@ -371,9 +226,11 @@ private final class NexusCodex: ObservableObject {
         pending.removeAll(); approvals.removeAll(); approval = nil
         queuedPrompt = nil; turnID = nil; threadID = nil; userEntryID = nil
         status = "Не подключено"
+        modelStatus = "Нет соединения"
     }
     private func fail(_ message: String) {
         disconnect(); error = message; status = "Ошибка соединения"
+        modelError = message
     }
     private func transportLost(_ message: String, retry: Bool) {
         let detail = lastStderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -398,6 +255,38 @@ private final class NexusCodex: ObservableObject {
         nextID += 1; pending[nextID] = method
         sendObject(["id": nextID, "method": method, "params": params])
     }
+    func refreshModels(reset: Bool = true) {
+        guard connected else { modelStatus = "Сначала подключитесь к серверу"; return }
+        guard !pending.values.contains("model/list") else { return }
+        if reset { modelAttempts = 0 }
+        modelAttempts += 1
+        modelStatus = "Загрузка моделей… (\(modelAttempts)/3)"
+        modelError = nil
+        request("model/list", ["limit": 100])
+        let id = nextID
+        let gen = generation
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, self.generation == gen, self.pending[id] == "model/list" else { return }
+            self.pending.removeValue(forKey: id)
+            self.modelListFailed("Codex не ответил на model/list.")
+        }
+    }
+    private func modelListFailed(_ reason: String) {
+        modelError = reason
+        modelStatus = "Не удалось загрузить модели"
+        guard connected, modelAttempts < 3 else { return }
+        let gen = generation
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, self.generation == gen, self.connected else { return }
+            self.refreshModels(reset: false)
+        }
+    }
+    func saveProjectPath() {
+        guard let server = currentServer else { return }
+        UserDefaults.standard.set(cwd, forKey: "codex.cwd." + server.id.uuidString)
+    }
     private func receive(_ data: Data) {
         buffer.append(data)
         while let end = buffer.firstIndex(of: 10) {
@@ -417,6 +306,7 @@ private final class NexusCodex: ObservableObject {
         if let e = obj["error"] as? [String: Any] {
             let msg = e["message"] as? String ?? "Неизвестная ошибка"
             if method == "initialize" { fail(msg); return }
+            if method == "model/list" { modelListFailed(msg); return }
             if method == "account/rateLimits/read" { limits = "Лимиты недоступны"; return }
             if method == "thread/resume" {
                 threadID = nil; savedThread = nil
@@ -438,15 +328,19 @@ private final class NexusCodex: ObservableObject {
                 guard let self, self.generation == gen, self.connected else { return }
                 self.reconnectAttempts = 0
             }
-            request("model/list", ["limit": 100]); refreshHistory(); request("account/rateLimits/read")
+            refreshModels(); refreshHistory(); request("account/rateLimits/read")
             if let savedThread { resume(savedThread) }
         case "model/list":
             let data = r["data"] as? [[String: Any]] ?? []
-            models = data.compactMap { m in
+            let loaded: [NexusModel] = data.compactMap { m in
                 guard let id = (m["model"] as? String ?? m["id"] as? String), m["hidden"] as? Bool != true else { return nil }
                 let efforts = (m["supportedReasoningEfforts"] as? [[String: Any]] ?? []).compactMap { $0["reasoningEffort"] as? String }
                 return NexusModel(id: id, title: m["displayName"] as? String ?? id, efforts: efforts, defaultEffort: m["defaultReasoningEffort"] as? String ?? "")
             }
+            guard !loaded.isEmpty else { modelListFailed("Сервер вернул пустой каталог моделей."); return }
+            models = loaded
+            modelStatus = "Доступно моделей: \(models.count)"
+            modelError = nil
             if !models.contains(where: { $0.id == model }) {
                 let preferred = data.first(where: { $0["isDefault"] as? Bool == true })?["model"] as? String
                 chooseModel(models.first(where: { $0.id == preferred })?.id ?? models.first?.id ?? "")
@@ -760,10 +654,30 @@ struct CodexChatView: View {
                     TextField("/var/www/project", text: $chat.cwd).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Text("Укажите конкретную директорию проекта. Не используйте / или /root.").font(.caption)
                 }
+                Section("Подключение") {
+                    Text(chat.status).foregroundStyle(chat.connected ? Color.green : Color.secondary)
+                    Button(chat.connecting ? "Подключение…" : "Переподключиться") { chat.connect(server) }
+                        .disabled(chat.connecting || chat.busy)
+                    if let problem = chat.error {
+                        Text(problem).font(.caption.monospaced()).textSelection(.enabled).foregroundStyle(.orange)
+                        Button("Копировать ошибку") { UIPasteboard.general.string = problem }
+                    }
+                }
                 Section("Модель") {
-                    Picker("Модель", selection: Binding(get: { chat.model }, set: { chat.chooseModel($0) })) {
-                        if chat.models.isEmpty { Text("Авто").tag("") }
-                        ForEach(chat.models) { Text($0.title).tag($0.id) }
+                    if chat.models.isEmpty {
+                        Text(chat.modelStatus).font(.subheadline).foregroundStyle(.secondary)
+                        Text("Автоматический выбор сервером доступен только при активном соединении. Каталог ещё не загружен.").font(.caption)
+                    } else {
+                        Picker("Модель", selection: Binding(get: { chat.model }, set: { chat.chooseModel($0) })) {
+                            if !chat.models.contains(where: { $0.id == chat.model }) { Text("Авто").tag(chat.model) }
+                            ForEach(chat.models) { Text($0.title).tag($0.id) }
+                        }
+                        Text(chat.modelStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button("Обновить список моделей") { chat.refreshModels() }.disabled(!chat.connected)
+                    if let problem = chat.modelError, chat.connected {
+                        Text(problem).font(.caption.monospaced()).textSelection(.enabled).foregroundStyle(.orange)
+                        Button("Копировать ошибку моделей") { UIPasteboard.general.string = problem }
                     }
                     if let m = chat.selectedModel, !m.efforts.isEmpty {
                         Picker("Рассуждения", selection: $chat.effort) {
@@ -780,7 +694,7 @@ struct CodexChatView: View {
             }
             .disabled(chat.busy)
             .navigationTitle("Настройки Codex")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { showSettings = false } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { chat.saveProjectPath(); showSettings = false } } }
             .alert("Разрешить запись?", isPresented: $showWriteWarning) {
                 Button("Отмена", role: .cancel) {}
                 Button("Разрешить") { chat.readOnly = false }
