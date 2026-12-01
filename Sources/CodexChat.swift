@@ -54,19 +54,19 @@ private final class NexusHostTrust: NIOSSHClientServerAuthenticationDelegate, @u
 }
 
 
-private struct NexusMessage: Identifiable {
+private struct NexusMessage: Identifiable, Codable {
     let id: String
     let role: String
     var text: String
     var detail = ""
 }
-private struct NexusModel: Identifiable {
+private struct NexusModel: Identifiable, Codable {
     let id: String
     let title: String
     let efforts: [String]
     let defaultEffort: String
 }
-private struct NexusThread: Identifiable {
+private struct NexusThread: Identifiable, Codable {
     let id: String
     let title: String
     let cwd: String
@@ -132,17 +132,129 @@ private final class NexusCodex: ObservableObject {
     private var initialized = false
     private var relayReady = false
     private var wantsConnection = false
+    @Published private(set) var blockedThread: String?
+    private var handlingRelay = false
+    private var sentThrough = 0
+
+    // A checkpoint is committed before new writes are sent and after each received
+    // envelope. On a fresh iOS process, reattach to the same relay/epoch rather
+    // than trying to acquire a second writer on the Codex thread.
+    private struct ApprovalRecord: Codable {
+        let rpc: Data
+        let title: String
+        let details: String
+        let canApprove: Bool
+        init?(_ value: NexusApproval) {
+            guard let data = try? JSONSerialization.data(withJSONObject: [value.rpcID]) else { return nil }
+            rpc = data; title = value.title; details = value.details; canApprove = value.canApprove
+        }
+        func materialize() -> NexusApproval? {
+            guard let ids = (try? JSONSerialization.jsonObject(with: rpc)) as? [Any], let id = ids.first else { return nil }
+            return NexusApproval(rpcID: id, title: title, details: details, canApprove: canApprove)
+        }
+    }
+    private struct Checkpoint: Codable {
+        let session: String
+        let epoch: String?
+        let eventSeq: Int
+        let writeSeq: Int
+        let requestID: Int
+        let outbox: [Int: Data]
+        let pending: [Int: String]
+        let initialized: Bool
+        let thread: String?
+        let savedThread: String?
+        let blockedThread: String?
+        let turn: String?
+        let queuedPrompt: String?
+        let userEntry: String?
+        let busy: Bool
+        let cwd: String
+        let model: String
+        let effort: String
+        let readOnly: Bool
+        let messages: [NexusMessage]
+        let models: [NexusModel]
+        let threads: [NexusThread]
+        let limits: String
+        let approvals: [ApprovalRecord]
+    }
+    private func checkpointURL() throws -> URL {
+        guard let server = currentServer,
+              let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let directory = base.appendingPathComponent("NexusCodexSessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var excluded = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? excluded.setResourceValues(values)
+        let identity = server.id.uuidString + "|" + server.host + "|" + String(server.port) + "|" + server.username
+        let name = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent(name + ".json")
+    }
+    @discardableResult
+    private func saveCheckpoint() -> Bool {
+        guard currentServer != nil else { return false }
+        do {
+            let waiting = ([approval].compactMap { $0 } + approvals).compactMap { ApprovalRecord($0) }
+            let state = Checkpoint(session: relaySession, epoch: relayEpoch, eventSeq: lastEventSeq,
+                writeSeq: nextWrite, requestID: nextID, outbox: outbox, pending: pending,
+                initialized: initialized, thread: threadID, savedThread: savedThread,
+                blockedThread: blockedThread, turn: turnID, queuedPrompt: queuedPrompt,
+                userEntry: userEntryID, busy: busy, cwd: cwd, model: model, effort: effort,
+                readOnly: readOnly, messages: messages, models: models, threads: threads,
+                limits: limits, approvals: waiting)
+            try JSONEncoder().encode(state).write(to: checkpointURL(), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch {
+            fail("Не удалось сохранить состояние Codex: \(error.localizedDescription). Новые запросы не отправлены.")
+            return false
+        }
+    }
+    private func restoreCheckpoint() throws {
+        let url = try checkpointURL()
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let state = try JSONDecoder().decode(Checkpoint.self, from: Data(contentsOf: url))
+        guard state.session.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil,
+              state.epoch == nil || state.epoch?.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil,
+              state.eventSeq >= 0, state.writeSeq >= 0, state.requestID >= 0 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        relaySession = state.session; relayEpoch = state.epoch; lastEventSeq = state.eventSeq
+        nextWrite = state.writeSeq; nextID = state.requestID; outbox = state.outbox; pending = state.pending
+        initialized = state.initialized; threadID = state.thread; savedThread = state.savedThread
+        blockedThread = state.blockedThread; turnID = state.turn; queuedPrompt = state.queuedPrompt
+        userEntryID = state.userEntry; busy = state.busy; cwd = state.cwd
+        model = state.model; effort = state.effort; readOnly = state.readOnly
+        messages = state.messages; models = state.models; threads = state.threads; limits = state.limits
+        let waiting = state.approvals.compactMap { $0.materialize() }
+        approval = waiting.first; approvals = Array(waiting.dropFirst())
+    }
+    private func flushOutbox() {
+        guard relayReady, let pipe else { return }
+        for key in outbox.keys.sorted() where key > sentThrough {
+            if let data = outbox[key] { pipe.yield(data); sentThrough = key }
+        }
+    }
 
     var selectedModel: NexusModel? { models.first { $0.id == model } }
     var canSend: Bool {
         let path = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = (path as NSString).standardizingPath
-        return connected && relayReady && !busy && path.hasPrefix("/") && !["/", "/root", "/home"].contains(normalized)
+        return connected && relayReady && !busy && blockedThread == nil && path.hasPrefix("/") && !["/", "/root", "/home"].contains(normalized)
     }
     func load(_ server: Server) {
         if currentServer == nil {
+            currentServer = server
             cwd = UserDefaults.standard.string(forKey: "codex.cwd." + server.id.uuidString) ?? ""
             savedThread = UserDefaults.standard.string(forKey: "codex.thread." + server.id.uuidString)
+            do { try restoreCheckpoint() }
+            catch {
+                fail("Не удалось прочитать сохранённый сеанс: \(error.localizedDescription). Не запускайте задачу повторно.")
+                return
+            }
         }
         currentServer = server
         wantsConnection = true
@@ -150,6 +262,7 @@ private final class NexusCodex: ObservableObject {
     }
     func suspend() {
         wantsConnection = false
+        guard saveCheckpoint() else { return }
         disconnect()
         error = nil
         status = "Связь приостановлена"
@@ -157,6 +270,7 @@ private final class NexusCodex: ObservableObject {
     func connect(_ server: Server, automatic: Bool = false) {
         wantsConnection = true
         disconnect()
+        guard saveCheckpoint() else { return }
         if !automatic { reconnectAttempts = 0 }
         lastStderr = ""
         modelAttempts = 0
@@ -256,7 +370,7 @@ private final class NexusCodex: ObservableObject {
         pipe?.finish(); pipe = nil
         task?.cancel(); task = nil
         if let ssh { Task { try? await ssh.close() } }
-        ssh = nil; connected = false; connecting = false; relayReady = false
+        ssh = nil; connected = false; connecting = false; relayReady = false; sentThrough = 0
         buffer = Data()
         // Do not discard in-flight requests, approvals, messages or turn state on a transport loss.
         status = "Не подключено"
@@ -288,7 +402,7 @@ private final class NexusCodex: ObservableObject {
         var line = data; line.append(10)
         nextWrite = number
         outbox[number] = line
-        if relayReady { pipe?.yield(line) }
+        if !handlingRelay && saveCheckpoint() { flushOutbox() }
     }
     private func acknowledge(_ number: Int) {
         for key in Array(outbox.keys) where key <= number { outbox.removeValue(forKey: key) }
@@ -298,6 +412,7 @@ private final class NexusCodex: ObservableObject {
         initialized = false; relayReady = false
         pending.removeAll(); approvals.removeAll(); approval = nil
         queuedPrompt = nil; turnID = nil; threadID = nil; userEntryID = nil; busy = false
+        blockedThread = nil; sentThrough = 0
     }
     private func receiveRelay(_ obj: [String: Any]) {
         switch obj["nexus"] as? String {
@@ -317,16 +432,13 @@ private final class NexusCodex: ObservableObject {
         case "ready":
             guard relayEpoch != nil else { fail("Нет серверного сеанса"); return }
             relayReady = true
-            for key in outbox.keys.sorted() {
-                if let line = outbox[key] { pipe?.yield(line) }
-            }
             if initialized {
                 connected = true; connecting = false; reconnectAttempts = 0
-                status = busy ? "Codex работает…" : "Подключено"
+                status = blockedThread != nil ? "Диалог занят" : (busy ? "Codex работает…" : "Подключено")
                 modelStatus = models.isEmpty ? "Загрузка моделей…" : "Доступно моделей: \(models.count)"
                 if models.isEmpty { refreshModels() }
             } else if !pending.values.contains("initialize") {
-                request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.2.0"], "capabilities": NSNull()])
+                request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.2.1"], "capabilities": NSNull()])
             }
         case "event", "ack":
             guard let seq = obj["seq"] as? Int else { return }
@@ -386,6 +498,7 @@ private final class NexusCodex: ObservableObject {
     func saveProjectPath() {
         guard let server = currentServer else { return }
         UserDefaults.standard.set(cwd, forKey: "codex.cwd." + server.id.uuidString)
+        saveCheckpoint()
     }
     private func receive(_ data: Data) {
         let gen = generation
@@ -395,7 +508,11 @@ private final class NexusCodex: ObservableObject {
             guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
                 fail("Повреждённый ответ серверного транспорта"); return
             }
+            handlingRelay = true
             receiveRelay(obj)
+            handlingRelay = false
+            guard saveCheckpoint() else { return }
+            flushOutbox()
         }
         if buffer.count > 16_000_000 { fail("Слишком большой ответ Codex") }
     }
@@ -412,7 +529,17 @@ private final class NexusCodex: ObservableObject {
             if method == "model/list" { modelListFailed(msg); return }
             if method == "account/rateLimits/read" { limits = "Лимиты недоступны"; return }
             if method == "thread/resume" {
-                threadID = nil; savedThread = nil
+                let attempted = threadID ?? savedThread
+                threadID = nil
+                if msg.localizedCaseInsensitiveContains("active writer") {
+                    savedThread = attempted
+                    blockedThread = attempted
+                    busy = false; queuedPrompt = nil
+                    status = "Диалог занят"
+                    error = "Этот диалог уже открыт другим процессом Codex. Он может ещё работать. Повторите открытие позже или создайте новый чат. Старое задание не отправляется повторно."
+                    return
+                }
+                savedThread = nil; blockedThread = nil
                 if let server = currentServer { UserDefaults.standard.removeObject(forKey: "codex.thread." + server.id.uuidString) }
             }
             if ["thread/resume", "thread/start", "turn/start"].contains(method) {
@@ -460,7 +587,7 @@ private final class NexusCodex: ObservableObject {
             guard let t = r["thread"] as? [String: Any], let id = t["id"] as? String else {
                 busy = false; queuedPrompt = nil; error = "Нет ID диалога"; return
             }
-            threadID = id; savedThread = id; cwd = t["cwd"] as? String ?? cwd
+            threadID = id; savedThread = id; blockedThread = nil; cwd = t["cwd"] as? String ?? cwd
             if let server = currentServer { UserDefaults.standard.set(id, forKey: "codex.thread." + server.id.uuidString) }
             var active = false
             if method == "thread/resume" {
@@ -566,8 +693,8 @@ private final class NexusCodex: ObservableObject {
     }
     func decide(_ accept: Bool) {
         guard connected, relayReady, let a = approval else { return }
-        sendObject(["id": a.rpcID, "result": ["decision": accept && a.canApprove ? "accept" : "decline"]])
         approval = approvals.isEmpty ? nil : approvals.removeFirst()
+        sendObject(["id": a.rpcID, "result": ["decision": accept && a.canApprove ? "accept" : "decline"]])
     }
     func chooseModel(_ id: String) {
         model = id
@@ -585,16 +712,22 @@ private final class NexusCodex: ObservableObject {
     func resume(_ id: String) {
         guard connected, !busy else { return }
         if savedThread != id { messages.removeAll() }
+        blockedThread = nil; error = nil
         busy = true; threadID = id; status = "Загрузка истории"
         // Do not override settings of an already running turn on reattach.
         // Every new turn explicitly sets the local read/write and approval policy.
         request("thread/resume", ["threadId": id])
     }
+    func retryBlockedThread() {
+        guard let id = blockedThread else { return }
+        resume(id)
+    }
     func newChat() {
         guard !busy else { return }
-        threadID = nil; savedThread = nil; messages = []; error = nil; userEntryID = nil
+        threadID = nil; savedThread = nil; blockedThread = nil; messages = []; error = nil; userEntryID = nil
         if let server = currentServer { UserDefaults.standard.removeObject(forKey: "codex.thread." + server.id.uuidString) }
         status = connected ? "Новый диалог" : "Не подключено"
+        saveCheckpoint()
     }
     func send(_ prompt: String) {
         guard canSend, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -667,6 +800,13 @@ struct CodexChatView: View {
                 .onChange(of: chat.messages.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
             }
             if let error = chat.error { Text(error).font(.footnote).foregroundStyle(.orange).textSelection(.enabled).padding(10) }
+            if chat.blockedThread != nil {
+                HStack {
+                    Button("Открыть снова") { chat.retryBlockedThread() }
+                    Spacer()
+                    Button("Новый чат") { chat.newChat() }
+                }.buttonStyle(.bordered).padding(.horizontal).disabled(!chat.connected)
+            }
             if let a = chat.approval {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(a.title).font(.headline)
@@ -696,7 +836,7 @@ struct CodexChatView: View {
         .onDisappear { chat.suspend() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { chat.load(server) }
-            else if phase == .inactive || phase == .background { chat.suspend() }
+            else if phase == .background { chat.suspend() }
         }
         .sheet(isPresented: $showHistory) { history }
         .sheet(isPresented: $showSettings) { settings }
