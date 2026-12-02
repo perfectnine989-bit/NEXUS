@@ -1,4 +1,4 @@
-# NEXUS 1.2.1 — persistent Codex transport
+# NEXUS 1.2.2 — persistent Codex transport
 
 Native Codex chat over SSH with the original JSONL stdio protocol. The app starts a private, detached Python relay on the VPS (Python 3, Linux and Codex CLI required). The relay keeps a single Codex app-server process running even when iOS suspends the app or the SSH connection drops. No public listening ports, extra API key or manual host key entry. First SSH connection uses trust on first use; subsequent host-key changes are rejected.
 
@@ -7,3 +7,5 @@ The relay uses a private Unix socket, tracks outgoing request sequence numbers, 
 Private files are placed under ~/.codex/nexus-relay-v2 with owner-only permissions; per-session relay.log contains diagnostic stderr. Original terminal/keychain caveats remain. Use a dedicated non-root user for real projects. The app uses existing credentials and Codex login.
 
 CI runs Tools/test_relay.py before generating the Swift payload and building the IPA. The test uses a mock Codex subprocess, kills the transport client mid-turn, reconnects, verifies the same child PID, replays completion and checks deduplication. Real Codex and iPhone lifecycle testing are still required.
+
+While a known turn is in progress, Nexus also checks the authoritative thread/turn status on reattach and periodically. It reconciles only the matching turn ID; if a read-only status check times out, it reconnects to the same relay. A manual task check and reconnect are available while busy. No prompt is replayed as a new task. This change does not establish whether the underlying model or command itself stalled; real-device validation is required.

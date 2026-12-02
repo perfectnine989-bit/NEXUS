@@ -135,6 +135,11 @@ private final class NexusCodex: ObservableObject {
     @Published private(set) var blockedThread: String?
     private var handlingRelay = false
     private var sentThrough = 0
+    private var watchdog: Task<Void, Never>?
+    private var checkID: Int?
+    private var checkThread: String?
+    private var checkTurn: String?
+    @Published private(set) var checkingTask = false
 
     // A checkpoint is committed before new writes are sent and after each received
     // envelope. On a fresh iOS process, reattach to the same relay/epoch rather
@@ -367,6 +372,8 @@ private final class NexusCodex: ObservableObject {
     }
     func disconnect() {
         generation = UUID()
+        watchdog?.cancel(); watchdog = nil
+        clearStatusCheck()
         pipe?.finish(); pipe = nil
         task?.cancel(); task = nil
         if let ssh { Task { try? await ssh.close() } }
@@ -394,6 +401,101 @@ private final class NexusCodex: ObservableObject {
             guard let self, self.generation == gen, self.wantsConnection, !self.connected, !self.connecting else { return }
             self.connect(server, automatic: true)
         }
+    }
+    private func clearStatusCheck() {
+        // Old read-only requests may still be in the relay outbox. Their replies
+        // are ignored; never remove a numbered write from the outbox itself.
+        for id in Array(pending.keys) where ["thread/read", "thread/turns/list"].contains(pending[id] ?? "") {
+            pending.removeValue(forKey: id)
+        }
+        checkID = nil; checkThread = nil; checkTurn = nil; checkingTask = false
+    }
+    private func startWatchdog() {
+        watchdog?.cancel()
+        let gen = generation
+        watchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.generation == gen, self.connected else { return }
+                if self.busy { self.checkTaskStatus() }
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+            }
+        }
+    }
+    func checkTaskStatus() {
+        guard connected, relayReady, busy, let threadID, let turnID,
+              checkID == nil, !pending.values.contains("turn/start"),
+              !pending.values.contains("thread/resume") else { return }
+        checkThread = threadID; checkTurn = turnID
+        sendStatusCheck("thread/read", ["threadId": threadID, "includeTurns": true])
+    }
+    private func sendStatusCheck(_ method: String, _ params: [String: Any]) {
+        let id = nextID + 1
+        checkID = id; checkingTask = true
+        request(method, params)
+        let gen = generation
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard let self, self.generation == gen, self.checkID == id else { return }
+            self.clearStatusCheck()
+            // Reattach to the same relay, never create a second writer or rerun a prompt.
+            self.transportLost("Codex не ответил на проверку статуса. Восстанавливаем связь.", retry: self.wantsConnection)
+        }
+    }
+    private func reconcileStatus(_ method: String, _ response: [String: Any], thread: String, turn: String) {
+        guard busy, threadID == thread, turnID == turn else { clearStatusCheck(); return }
+        let turns: [[String: Any]]
+        if method == "thread/read" {
+            guard let info = response["thread"] as? [String: Any], info["id"] as? String == thread else {
+                clearStatusCheck(); status = "Статус задачи не подтверждён"; return
+            }
+            turns = info["turns"] as? [[String: Any]] ?? []
+            let state = info["status"] as? [String: Any] ?? [:]
+            let flags = state["activeFlags"] as? [String] ?? []
+            if flags.contains("waitingOnApproval") {
+                status = "Ожидает подтверждения"
+            } else if flags.contains("waitingOnUserInput") {
+                status = "Ожидает ответа пользователя"
+            }
+            if !turns.contains(where: { $0["id"] as? String == turn }) {
+                // Paginated threads may omit turns from thread/read.
+                if state["type"] as? String == "active" {
+                    clearStatusCheck()
+                    if flags.isEmpty { status = "Codex работает · проверено" }
+                } else {
+                    sendStatusCheck("thread/turns/list", ["threadId": thread, "limit": 10, "sortDirection": "desc", "itemsView": "full"])
+                }
+                return
+            }
+        } else {
+            turns = response["data"] as? [[String: Any]] ?? []
+        }
+        clearStatusCheck()
+        guard let match = turns.first(where: { $0["id"] as? String == turn }),
+              let state = match["status"] as? String else {
+            status = "Статус задачи не подтверждён"; return
+        }
+        if state == "inProgress" {
+            if status != "Ожидает подтверждения" && status != "Ожидает ответа пользователя" && status != "Остановка…" {
+                status = "Codex работает · проверено"
+            }
+            return
+        }
+        guard ["completed", "interrupted", "failed"].contains(state) else {
+            status = "Статус задачи не подтверждён"; return
+        }
+        // Never declare success based on a timer or on a previous turn.
+        // Restore the final items for this exact turn if the notification was missed.
+        for item in match["items"] as? [[String: Any]] ?? [] { render(item) }
+        finishTurn(match)
+    }
+    private func finishTurn(_ turn: [String: Any]) {
+        clearStatusCheck()
+        busy = false; turnID = nil; userEntryID = nil
+        approvals.removeAll(); approval = nil; reconnectAttempts = 0
+        let state = turn["status"] as? String ?? "unknown"
+        status = state == "completed" ? "Готово" : "Задача: \(state)"
+        if let e = turn["error"] as? [String: Any] { error = e["message"] as? String }
+        refreshHistory(); request("account/rateLimits/read")
     }
     private func sendObject(_ object: [String: Any]) {
         let number = nextWrite + 1
@@ -437,8 +539,9 @@ private final class NexusCodex: ObservableObject {
                 status = blockedThread != nil ? "Диалог занят" : (busy ? "Codex работает…" : "Подключено")
                 modelStatus = models.isEmpty ? "Загрузка моделей…" : "Доступно моделей: \(models.count)"
                 if models.isEmpty { refreshModels() }
+                startWatchdog()
             } else if !pending.values.contains("initialize") {
-                request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.2.1"], "capabilities": NSNull()])
+                request("initialize", ["clientInfo": ["name": "nexus", "title": "Nexus iOS", "version": "1.2.2"], "capabilities": NSNull()])
             }
         case "event", "ack":
             guard let seq = obj["seq"] as? Int else { return }
@@ -523,6 +626,17 @@ private final class NexusCodex: ObservableObject {
             return
         }
         guard let id = obj["id"] as? Int, let method = pending.removeValue(forKey: id) else { return }
+        if ["thread/read", "thread/turns/list"].contains(method) {
+            guard checkID == id, let thread = checkThread, let turn = checkTurn else { return }
+            if let e = obj["error"] as? [String: Any] {
+                clearStatusCheck()
+                status = "Статус задачи не подтверждён"
+                error = "Проверка задачи: " + (e["message"] as? String ?? "Неизвестная ошибка")
+            } else {
+                reconcileStatus(method, obj["result"] as? [String: Any] ?? [:], thread: thread, turn: turn)
+            }
+            return
+        }
         if let e = obj["error"] as? [String: Any] {
             let msg = e["message"] as? String ?? "Неизвестная ошибка"
             if method == "initialize" { fail(msg); return }
@@ -561,6 +675,7 @@ private final class NexusCodex: ObservableObject {
             }
             refreshModels(); refreshHistory(); request("account/rateLimits/read")
             if let savedThread { resume(savedThread) }
+            startWatchdog()
         case "model/list":
             let data = r["data"] as? [[String: Any]] ?? []
             let loaded: [NexusModel] = data.compactMap { m in
@@ -635,12 +750,11 @@ private final class NexusCodex: ObservableObject {
         case "item/started", "item/completed":
             if let item = p["item"] as? [String: Any] { render(item) }
         case "turn/completed":
-            busy = false; turnID = nil; userEntryID = nil; approvals.removeAll(); approval = nil; reconnectAttempts = 0
-            let t = p["turn"] as? [String: Any] ?? [:]
-            let state = t["status"] as? String ?? "completed"
-            status = state == "completed" ? "Готово" : "Задача: \(state)"
-            if let e = t["error"] as? [String: Any] { error = e["message"] as? String }
-            refreshHistory(); request("account/rateLimits/read")
+            guard let t = p["turn"] as? [String: Any],
+                  let completedID = t["id"] as? String,
+                  turnID == nil || turnID == completedID else { return }
+            for item in t["items"] as? [[String: Any]] ?? [] { render(item) }
+            finishTurn(t)
         case "serverRequest/resolved":
             if let requestID = p["requestId"] {
                 let key = String(describing: requestID)
@@ -752,7 +866,7 @@ private final class NexusCodex: ObservableObject {
             "cwd": cwd, "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandboxPolicy": sandbox]
         if !model.isEmpty { p["model"] = model }
         if !effort.isEmpty { p["effort"] = effort }
-        request("turn/start", p); status = "Codex работает…"
+        status = "Codex работает…"; request("turn/start", p)
     }
     func interrupt() {
         guard connected, relayReady, let threadID, let turnID else { return }
@@ -800,6 +914,14 @@ struct CodexChatView: View {
                 .onChange(of: chat.messages.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
             }
             if let error = chat.error { Text(error).font(.footnote).foregroundStyle(.orange).textSelection(.enabled).padding(10) }
+            if chat.busy {
+                HStack {
+                    Button(chat.checkingTask ? "Проверяем…" : "Проверить задачу") { chat.checkTaskStatus() }
+                        .disabled(!chat.connected || chat.checkingTask || !chat.canInterrupt)
+                    Spacer()
+                    Button("Переподключиться") { chat.connect(server) }.disabled(chat.connecting)
+                }.font(.caption).buttonStyle(.bordered).padding(.horizontal)
+            }
             if chat.blockedThread != nil {
                 HStack {
                     Button("Открыть снова") { chat.retryBlockedThread() }
@@ -908,7 +1030,7 @@ struct CodexChatView: View {
                 Section("Подключение") {
                     Text(chat.status).foregroundStyle(chat.connected ? Color.green : Color.secondary)
                     Button(chat.connecting ? "Подключение…" : "Переподключиться") { chat.connect(server) }
-                        .disabled(chat.connecting || chat.busy)
+                        .disabled(chat.connecting)
                     if let problem = chat.error {
                         Text(problem).font(.caption.monospaced()).textSelection(.enabled).foregroundStyle(.orange)
                         Button("Копировать ошибку") { UIPasteboard.general.string = problem }
